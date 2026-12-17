@@ -6,7 +6,8 @@ from pathlib import Path
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import patch
+from http.client import IncompleteRead
+from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 
 from _load import FIX, load
@@ -214,6 +215,21 @@ class PaperLoop(unittest.TestCase):
         events = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(events[-1]["event"], "replay_complete")
         self.assertEqual(events[-1]["proposals"], 1)
+
+    def test_incomplete_http_body_halts_tick_without_stopping_runner(self):
+        keys = {"APCA_API_KEY_ID": "test-key", "APCA_API_SECRET_KEY": "test-secret"}
+        with patch.dict(os.environ, keys):
+            client = loop.Alpaca("iex", paper=True)
+        response = MagicMock()
+        response.__enter__.return_value.read.side_effect = IncompleteRead(b'{"is_open":')
+        with patch.object(client.opener, "open", return_value=response):
+            with patch.object(self.broker, "clock", client.clock):
+                self.tick()
+        self.assertEqual(self.events[-1]["event"], "halt")
+        self.assertIn("GET request failed", self.events[-1]["reason"])
+        self.assertEqual(self.broker.submissions, [])
+        self.tick()
+        self.assertEqual(len(self.broker.submissions), 1)
 
 
 class AlpacaAdapter(unittest.TestCase):

@@ -4,6 +4,7 @@ import argparse
 import datetime as dt
 from decimal import Decimal, DecimalException
 import fcntl
+from http.client import HTTPException
 import importlib.util
 import json
 import math
@@ -115,10 +116,10 @@ class Alpaca:
                     if type(body["code"]) is int and detail and not any(
                             word in detail for word in ("client_order_id", "client order id", "duplicate", "unique")):
                         raise OrderRejected(message) from None
-                except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                except (AttributeError, HTTPException, KeyError, OSError, TypeError, ValueError):
                     pass
             raise LoopError(message) from None
-        except (URLError, OSError, ValueError):
+        except (HTTPException, URLError, OSError, ValueError):
             raise LoopError("%s request failed or returned invalid JSON" % method) from None
 
     def clock(self):
