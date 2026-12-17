@@ -2,7 +2,7 @@
 
 import argparse
 import datetime as dt
-from decimal import Decimal, DecimalException
+from decimal import Decimal, DecimalException, ROUND_DOWN
 import fcntl
 from http.client import HTTPException
 import importlib.util
@@ -75,12 +75,29 @@ def config(raw):
     cfg = dict(risk.DEFAULTS, **raw)
     if cfg["paper"] is not True:
         raise LoopError("set paper to true; this runner cannot use a live account")
-    for key in ("max_loss_per_trade_usd", "max_daily_loss_usd", "max_trades_per_day"):
-        integer = key == "max_trades_per_day"
+    cfg.update(budget=10000 if cfg["budget"] is None else cfg["budget"],
+               risk_per_trade_pct=raw.get("risk_per_trade_pct", 1),
+               eod_close_minutes=raw.get("eod_close_minutes", 10),
+               wait_for_open=raw.get("wait_for_open", True))
+    for key in ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_daily_loss_usd", "max_trades_per_day"):
+        integer = key in ("max_trades_per_day", "eod_close_minutes")
         value = cfg[key]
         if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
                 or (integer and value != int(value))):
             raise LoopError(key + " must be a positive " + ("integer" if integer else "number"))
+    if cfg["risk_per_trade_pct"] > 100 or cfg["eod_close_minutes"] > 390:
+        raise LoopError("risk_per_trade_pct cannot exceed 100; eod_close_minutes cannot exceed 390")
+    if type(cfg["wait_for_open"]) is not bool:
+        raise LoopError("wait_for_open must be a boolean")
+    cap = number(cfg["budget"]) * number(cfg["risk_per_trade_pct"]) / 100
+    if "max_loss_per_trade_usd" in raw:
+        value = raw["max_loss_per_trade_usd"]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise LoopError("max_loss_per_trade_usd must be a positive number")
+        cap = min(cap, number(value))
+    cfg["max_loss_per_trade_usd"] = float(cap.quantize(Decimal("0.01"), rounding=ROUND_DOWN))
+    if not cfg["max_loss_per_trade_usd"]:
+        raise LoopError("planned risk cap must be at least one cent")
     cfg.update(allow_margin=False, allow_short=False, allow_options=False, require_stop=True)
     return cfg
 
@@ -187,6 +204,11 @@ class Alpaca:
     def cancel(self, order_id):
         self.request(PAPER, "/v2/orders/" + quote(order_id, safe=""), method="DELETE")
 
+    def close_position(self, client_id, symbol, qty):
+        payload = {"client_order_id": client_id, "symbol": symbol, "qty": str(abs(qty)),
+                   "side": "sell" if qty > 0 else "buy", "type": "market", "time_in_force": "day"}
+        return self.request(PAPER, "/v2/orders", method="POST", payload=payload)
+
 
 class Journal:
     def __init__(self, path=None):
@@ -220,11 +242,12 @@ class Runner:
         self.paper, self.interval, self.started = paper, interval, clock()
         self.orders = journal.state["orders"]
         self.seen = set()
+        self.flat_day = None
 
     def log(self, event, **fields):
         self.emit(dict(fields, event=event, at=wire_time(self.clock())))
 
-    def reconcile(self, day, cancel_entries):
+    def checked_account(self):
         account = self.broker.account()
         if (account["status"] != "ACTIVE" or account["trading_blocked"] is not False
                 or account["account_blocked"] is not False or not account["id"]):
@@ -234,7 +257,10 @@ class Runner:
             self.journal.save()
         if self.journal.state["account"] != account["id"]:
             raise LoopError("journal belongs to a different paper account")
+        return account
 
+    def reconcile(self, day, cancel_entries):
+        account = self.checked_account()
         midnight = entry.eastern_to_utc(dt.datetime.fromisoformat(day))
         orders = self.broker.list_orders("open") + self.broker.list_orders("all", after=midnight)
         positions = self.broker.positions()
@@ -305,11 +331,55 @@ class Runner:
             raise LoopError("; ".join(unsafe))
         gross_cash = number(account["cash"])
         cash = min(gross_cash, number(account["buying_power"])) - reserved
-        allocated = reserved
-        if self.cfg.get("budget"):
-            allocated += sum(number(p["cost_basis"]) for p in positions)
+        allocated = reserved + sum(number(p["cost_basis"]) for p in positions)
         return {"cash": float(cash), "gross_cash": float(gross_cash), "positions": positions,
                 "allocated": float(allocated)}
+
+    def flatten(self, day):
+        self.checked_account()
+        prefix = "orb-eod-" + day + "-"
+        orders = self.broker.list_orders("open")
+        if orders:
+            for order in orders:
+                if (not (order["client_order_id"].startswith(prefix) and order["type"] == "market")
+                        and order["status"] != "pending_cancel"):
+                    self.broker.cancel(order["id"])
+                    self.log("eod_cancel_requested", broker_order_id=order["id"])
+            return False
+        positions = self.broker.positions()
+        if not positions:
+            for rec in self.orders.values():
+                if not rec.get("settled"):
+                    rec.update(settled=True, remaining="0")
+                    self.journal.save()
+            if self.flat_day != day:
+                self.flat_day = day
+                self.log("eod_flat")
+            return True
+
+        midnight = entry.eastern_to_utc(dt.datetime.fromisoformat(day))
+        exits = [o for o in self.broker.list_orders("all", after=midnight)
+                 if o["client_order_id"].startswith(prefix) and o["type"] == "market"]
+        for position in positions:
+            symbol, qty = position["symbol"], number(position["qty"])
+            previous = [o for o in exits if o["symbol"] == symbol]
+            if not qty or any(o["status"] not in TERMINAL for o in previous):
+                continue
+            if previous:
+                last = max(previous, key=lambda o: int(o["client_order_id"].rsplit("-", 1)[1]))
+                if (last["side"] != ("sell" if qty > 0 else "buy")
+                        or abs(qty) > number(last["qty"]) - number(last["filled_qty"])):
+                    raise LoopError("position does not match the latest end-of-day close fill: " + symbol)
+            market, stamp = self.market_clock()
+            if not self.is_closing(market, stamp):
+                raise LoopError("market is no longer in the end-of-day close window")
+            client_id = prefix + symbol + "-" + str(len(previous) + 1)
+            ack = self.broker.close_position(client_id, symbol, qty)
+            if not isinstance(ack, dict) or ack.get("client_order_id") != client_id or not ack.get("id"):
+                raise LoopError("invalid end-of-day closure acknowledgement")
+            self.log("eod_close_submitted", symbol=symbol, qty=str(qty), client_order_id=client_id,
+                     broker_order_id=ack["id"])
+        return False
 
     def risk_state(self):
         return {"orders": [dict(rec, status="placed", kind="entry", side="buy")
@@ -317,35 +387,52 @@ class Runner:
 
     def tick(self, symbols):
         try:
-            self.run_tick(symbols)
+            return self.run_tick(symbols)
         except (LoopError, risk.RiskError, entry.EntryError) as exc:
             self.log("halt", reason=str(exc))
         except (KeyError, TypeError, ValueError, DecimalException, OverflowError, OSError):
             self.log("halt", reason="invalid data or journal I/O failure")
 
-    def run_tick(self, symbols):
-        now = self.clock()
+    def market_clock(self):
         market = self.broker.clock()
-        if abs((utc(market["timestamp"]) - now).total_seconds()) > 30:
+        stamp = utc(market["timestamp"])
+        if abs((stamp - self.clock()).total_seconds()) > 30:
             raise LoopError("broker clock is not synchronized")
-        is_open = market["is_open"] is True
+        return market, stamp
+
+    def is_closing(self, market, stamp):
+        return (market["is_open"] is True
+                and utc(market["next_close"]) - stamp <= dt.timedelta(minutes=self.cfg["eod_close_minutes"]))
+
+    def run_tick(self, symbols):
+        market, now = self.market_clock()
         local = entry.to_eastern(now)
         day = local.date().isoformat()
+        if market["is_open"] is not True:
+            if self.paper and self.flat_day != day:
+                try:
+                    self.reconcile(day, cancel_entries=True)
+                except LoopError as exc:
+                    self.log("halt", reason=str(exc))
+            return utc(market["next_open"]) if self.cfg["wait_for_open"] else None
+        if self.is_closing(market, now):
+            if (not self.paper or self.flatten(day)) and self.cfg["wait_for_open"]:
+                return utc(market["next_open"])
+            return
         window = risk.window_check(local, self.cfg)[0]
-        closing = is_open and (utc(market["next_close"]) - now).total_seconds() <= 300
         killed = self.killed()
         if self.paper:
-            portfolio = self.reconcile(day, killed or not is_open or bool(window) or closing)
+            portfolio = self.reconcile(day, killed or bool(window))
         else:
             allocated = sum(float(r["qty"]) * float(r["limit_price"]) for r in self.orders.values()
                             if r["date"] == day)
-            gross_cash = float(self.cfg.get("budget") or 5000)
+            gross_cash = float(self.cfg["budget"])
             portfolio = {"cash": gross_cash - allocated, "gross_cash": gross_cash,
                          "positions": [], "allocated": allocated}
         if killed:
             self.log("halt", reason="kill switch is active")
             return
-        if not is_open or closing or window:
+        if window:
             return
         start = self.broker.session_start(day)
         if entry.to_eastern(start).time() != entry.OPEN:
@@ -391,10 +478,11 @@ class Runner:
             plan = exits.compute(trigger["price"], "or_mid", None, "r", Decimal(2),
                                  opening["high"], opening["low"])
             plan = dict(plan, symbol=symbol, date=day, setup="orb", entry_time=trigger["time"])
-            budget = self.cfg.get("budget")
-            sizing_cash = min(cash, float(budget) - portfolio["allocated"]) if budget else cash
-            sized = size.size_trade(plan, self.cfg, budget=budget or max(1, cash),
-                                    limit=plan["entry"], cash=sizing_cash, today=day, spendable_cash=cash - buffer)
+            budget = self.cfg["budget"]
+            budget_buffer = round(budget * float(self.cfg["cash_buffer_pct"] or 0) / 100, 2)
+            spendable_cash = min(cash - buffer, budget - budget_buffer - portfolio["allocated"])
+            sized = size.size_trade(plan, self.cfg, budget=budget,
+                                    limit=plan["entry"], today=day, spendable_cash=spendable_cash)
         except (size.SizeError, exits.PlanError) as exc:
             self.log("blocked", symbol=symbol, reason=str(exc))
             return
@@ -411,10 +499,8 @@ class Runner:
         if self.killed():
             raise LoopError("kill switch is active")
         if self.paper:
-            market = self.broker.clock()
-            stamp = utc(market["timestamp"])
-            if (market["is_open"] is not True or (utc(market["next_close"]) - stamp).total_seconds() <= 300
-                    or abs((stamp - self.clock()).total_seconds()) > 30
+            market, stamp = self.market_clock()
+            if (market["is_open"] is not True or self.is_closing(market, stamp)
                     or not 0 <= (stamp - bar_end).total_seconds() < step
                     or risk.window_check(entry.to_eastern(stamp), self.cfg)[0]):
                 raise LoopError("entry window or bar freshness changed before submission")
@@ -448,7 +534,7 @@ class Runner:
                 raise
             rec["broker_id"] = ack["id"]
             self.journal.save()
-            self.log("submitted", client_order_id=client_id)
+            self.log("submitted", client_order_id=client_id, broker_order_id=ack["id"])
             return True
 
 
@@ -465,7 +551,11 @@ class Replay:
 
     def clock(self):
         now = self.now()
-        return {"timestamp": wire_time(now), "is_open": True, "next_close": wire_time(now + dt.timedelta(hours=1))}
+        local = entry.to_eastern(now)
+        close = entry.eastern_to_utc(dt.datetime.combine(local.date(), entry.session(local.date())[1]))
+        return {"timestamp": wire_time(now), "is_open": now < close, "next_close": wire_time(close),
+                "next_open": wire_time(entry.eastern_to_utc(dt.datetime.combine(
+                    local.date() + dt.timedelta(days=1), entry.OPEN)))}
 
     def session_start(self, day):
         return entry.eastern_to_utc(dt.datetime.combine(dt.date.fromisoformat(day), entry.OPEN))
@@ -508,10 +598,13 @@ def run(args):
         runner = Runner(broker, journal, raw, entry.utc_now, emit, killed, args.paper, interval)
         runner.log("started", mode="paper" if args.paper else "dry_run", feed=args.feed, symbols=symbols)
         while True:
-            runner.tick(symbols)
+            next_open = runner.tick(symbols)
             if args.once:
                 break
-            time.sleep(args.every)
+            delay = (next_open - runner.clock()).total_seconds() if next_open else 0
+            if delay > 0:
+                runner.log("waiting_for_open", next_open=wire_time(next_open))
+            time.sleep(delay if delay > 0 else args.every)
 
     if args.paper:
         args.state.parent.mkdir(parents=True, exist_ok=True)

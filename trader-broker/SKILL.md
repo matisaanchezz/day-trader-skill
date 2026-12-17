@@ -149,29 +149,51 @@ only if your Alpaca plan provides real-time SIP data. The loop polls closed
 
 The loop reuses the opening-range breakout, midpoint stop, 2R target, bracket
 sizer and `trader-risk` gate. It reads `trader/config.json` when present
-(`--config PATH` overrides it). Defaults are $50 of risk at the stop per entry,
-$150 of cumulative planned risk and 3 entries per New York session. The daily
-limits include reserved orders and are not reset by wins, cancellations or a
-restart. The loop is long-only, cash-funded and limited to US stocks and ETFs.
-Stops can slip; these limits do not guarantee a maximum realized loss.
+(`--config PATH` overrides it). Its default `budget` is $10,000 and
+`risk_per_trade_pct` is 1: up to $100 of planned loss per entry at the stop.
+Shares are rounded down from the risk cap divided by the entry-to-stop
+distance, and other constraints can reduce or block the order. An explicit
+`max_loss_per_trade_usd` can lower, but not raise, the percentage cap. The
+defaults of $150 of cumulative planned risk and 3 entries per New York
+session still include reserved orders and are not reset by wins,
+cancellations or a restart. The loop is long-only, cash-funded and limited to
+US stocks and ETFs. Stops can slip; these limits do not guarantee a maximum
+realized loss.
 
 Keep the journal at `trader/state/alpaca-paper.json` (or one stable `--state`
 path per dedicated account). The runner reconciles orders and positions before
 submitting. An unknown order, an unexplained position or a submission whose
 outcome is still unknown blocks further entries. Check the paper dashboard
 and the JSON-lines output before intervening; do not delete the journal or
-manually trade in the same account while the runner is active.
+manually trade in the same account while the runner is active. View orders
+and executions in the Orders section of the [Alpaca Paper dashboard](https://app.alpaca.markets/paper/dashboard).
+Match them to the `broker_order_id` in the runner's JSON output.
+
+The runner blocks new entries and starts end-of-day cleanup
+`eod_close_minutes` before the close (default 10). In `--paper` mode it cancels
+open orders, then submits market orders to close **all positions in the
+dedicated paper account**. It uses Alpaca's clock, including shortened
+sessions, and checks that both positions and open orders are gone. Monitor
+the dashboard: fills and timely closure are not guaranteed if the process
+stops, the market halts, or the broker rejects an order. Dry-run never changes
+orders or positions.
+
+Leave the loop running to wake at the Alpaca clock's next market open, both
+when started outside regular hours and after a confirmed end-of-day cleanup.
+The opening-range strategy still waits for its initial 15-minute range and
+a qualifying breakout before it can submit an entry. Set `"wait_for_open":
+false` to keep polling instead of sleeping until the next open, or use
+`--once` to run a single tick without sleeping.
 
 To halt new entries, run `touch trader/state/alpaca-paper.kill` (or create
 the path passed via `--kill-file`). Keep the loop running to reconcile and
-request cancellation of unfilled bot entries. It will not cancel filled or
-partially filled brackets or flatten positions automatically. Alpaca may not
-activate bracket exits until the whole parent fills; if there is an unprotected
-partial fill, the runner blocks new entries and you must review the paper
-account. Brackets use GTC so protection can stay in place after the close.
-Monitor and manage open positions, including at the close. Remove the kill
-file only after checking the broker state. Ctrl+C stops the process, but it
-does not clear orders or positions at Alpaca.
+request cancellation of unfilled bot entries. The kill switch does not cancel
+filled or partially filled brackets during the regular entry window, and it
+does not disable end-of-day cleanup. Alpaca may not activate bracket exits until
+the whole parent fills; if there is an unprotected partial fill, the runner
+blocks new entries and you must review the paper account. Remove the kill file
+only after checking the broker state. Ctrl+C stops the process, but it does
+not clear orders or positions at Alpaca.
 
 ## Setup B: Interactive Brokers (connector in Claude's directory)
 
