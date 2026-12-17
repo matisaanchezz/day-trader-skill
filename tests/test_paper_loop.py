@@ -216,6 +216,17 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(len(self.broker.submissions), 2)
         self.assertEqual(self.events[-1]["event"], "blocked")
 
+    def test_pending_reservations_do_not_reduce_required_cash_buffer(self):
+        self.runner = self.make_runner({"max_position_pct": 100})
+        account = dict(self.broker.account(), cash="6400", buying_power="6400")
+        with patch.object(self.broker, "account", return_value=account):
+            self.tick()
+            self.tick("AAPL")
+        self.assertEqual(len(self.broker.submissions), 1)
+        self.assertEqual(self.broker.submissions[0][1]["qty"], "8")
+        self.assertEqual(self.events[-1]["event"], "blocked")
+        self.assertIn("cash: leaves $573.12 cash, under your 10% buffer of $640", self.events[-1]["reasons"])
+
     def test_stale_data_and_incomplete_range_are_rejected(self):
         self.tick(at=BREAKOUT + dt.timedelta(minutes=5))
         self.assertEqual(self.events[-1]["reason"], "stale breakout")

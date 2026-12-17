@@ -303,11 +303,13 @@ class Runner:
             unsafe.append("positions do not match reconciled fills")
         if unsafe:
             raise LoopError("; ".join(unsafe))
-        cash = min(number(account["cash"]), number(account["buying_power"])) - reserved
+        gross_cash = number(account["cash"])
+        cash = min(gross_cash, number(account["buying_power"])) - reserved
         allocated = reserved
         if self.cfg.get("budget"):
             allocated += sum(number(p["cost_basis"]) for p in positions)
-        return {"cash": float(cash), "positions": positions, "allocated": float(allocated)}
+        return {"cash": float(cash), "gross_cash": float(gross_cash), "positions": positions,
+                "allocated": float(allocated)}
 
     def risk_state(self):
         return {"orders": [dict(rec, status="placed", kind="entry", side="buy")
@@ -337,7 +339,8 @@ class Runner:
         else:
             allocated = sum(float(r["qty"]) * float(r["limit_price"]) for r in self.orders.values()
                             if r["date"] == day)
-            portfolio = {"cash": float(self.cfg.get("budget") or 5000) - allocated,
+            gross_cash = float(self.cfg.get("budget") or 5000)
+            portfolio = {"cash": gross_cash - allocated, "gross_cash": gross_cash,
                          "positions": [], "allocated": allocated}
         if killed:
             self.log("halt", reason="kill switch is active")
@@ -399,7 +402,7 @@ class Runner:
         order.update(time_in_force="gtc", client_order_id=client_id)
         prices = {p["symbol"]: float(number(p["current_price"])) for p in portfolio["positions"]}
         verdict = risk.check([order], self.cfg, portfolio=portfolio, prices=prices, state=self.risk_state(),
-                             now=self.clock())["results"][0]
+                             now=self.clock(), cash_buffer_base=portfolio["gross_cash"])["results"][0]
         if verdict["verdict"] != "PASS":
             self.log("blocked", symbol=symbol, reasons=verdict["reasons"])
             return
