@@ -260,10 +260,12 @@ class Runner:
             raise LoopError("journal belongs to a different paper account")
         return account
 
-    def reconcile(self, day, cancel_entries):
+    def reconcile(self, day, cancel_entries, eod_flat=False):
         account = self.checked_account()
         orders = self.broker.list_orders("open")
         positions = self.broker.positions()
+        if eod_flat and (orders or positions):
+            raise LoopError("account is no longer flat during end-of-day reconciliation")
         known, held, reserved, unsafe = set(), {}, Decimal(0), []
         for client_id, rec in self.orders.items():
             if rec.get("settled"):
@@ -296,6 +298,9 @@ class Runner:
                 known.add(leg["id"])
                 sold += leg_filled
             remaining = filled - sold
+            terminal = status in TERMINAL and all(leg["status"] in TERMINAL for leg in legs)
+            if eod_flat and terminal and remaining >= 0:
+                remaining = Decimal(0)
             for leg in legs:
                 if (leg["type"] == "stop" and leg["status"] in WORKING_STOP
                         and number(leg["stop_price"]) == number(rec["stop"])
@@ -312,7 +317,7 @@ class Runner:
                 if (cancel_entries or rec["date"] != day) and filled == 0 and status != "pending_cancel":
                     self.broker.cancel(parent["id"])
                     self.log("cancel_requested", client_order_id=client_id)
-            settled = status in TERMINAL and remaining == 0 and all(leg["status"] in TERMINAL for leg in legs)
+            settled = terminal and remaining == 0
             changes = {"status": status, "filled_qty": str(filled), "remaining": str(remaining), "settled": settled,
                        "broker_id": parent["id"], "broker_ids": sorted([parent["id"]] + [leg["id"] for leg in legs])}
             if any(rec.get(key) != value for key, value in changes.items()):
@@ -322,7 +327,7 @@ class Runner:
 
         if any(row["id"] not in known for row in orders):
             unsafe.append("untracked orders")
-        if self.cfg.get("pdt_guard") and number(account["daytrade_count"]) >= 3:
+        if not eod_flat and self.cfg.get("pdt_guard") and number(account["daytrade_count"]) >= 3:
             unsafe.append("broker day-trade count has reached the PDT guard")
         actual = {p["symbol"]: number(p["qty"]) for p in positions}
         if actual != held:
@@ -348,10 +353,8 @@ class Runner:
             return False
         positions = self.broker.positions()
         if not positions:
-            for rec in self.orders.values():
-                if not rec.get("settled"):
-                    rec.update(settled=True, remaining="0")
-                    self.journal.save()
+            if any(not rec.get("settled") for rec in self.orders.values()):
+                self.reconcile(day, cancel_entries=False, eod_flat=True)
             if self.flat_day != day:
                 self.flat_day = day
                 self.log("eod_flat")

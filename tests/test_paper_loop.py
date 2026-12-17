@@ -298,8 +298,21 @@ class PaperLoop(unittest.TestCase):
         self.broker.holdings = []
         self.assertEqual(self.tick("AAPL", at=threshold + dt.timedelta(seconds=60)), NEXT_OPEN)
         self.assertEqual(self.events[-1]["event"], "eod_flat")
-        self.assertTrue(self.runner.orders[parent["client_order_id"]]["settled"])
+        record = loop.Journal(self.state).state["orders"][parent["client_order_id"]]
+        self.assertTrue(record["settled"])
+        self.assertEqual((record["status"], record["filled_qty"], record["remaining"]), ("canceled", "2", "0"))
         self.assertEqual(len(self.broker.submissions), 1)
+
+    def test_eod_saves_final_status_of_canceled_unfilled_entry(self):
+        self.tick()
+        client_id, _ = self.broker.submissions[0]
+        self.assertEqual(self.runner.orders[client_id]["status"], "reserved")
+        threshold = CLOSE - dt.timedelta(minutes=10)
+        self.tick(at=threshold)
+        self.assertEqual(self.tick(at=threshold + dt.timedelta(seconds=15)), NEXT_OPEN)
+        record = loop.Journal(self.state).state["orders"][client_id]
+        self.assertEqual((record["status"], record["filled_qty"], record["remaining"]), ("canceled", "0", "0"))
+        self.assertTrue(record["settled"])
 
     def test_configured_close_window_blocks_dry_run_entries_without_writes(self):
         self.runner = self.make_runner({"eod_close_minutes": 30, "wait_for_open": False}, paper=False)
