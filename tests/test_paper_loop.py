@@ -314,6 +314,24 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual((record["status"], record["filled_qty"], record["remaining"]), ("canceled", "0", "0"))
         self.assertTrue(record["settled"])
 
+    def test_eod_releases_missing_unacknowledged_reservation_when_flat(self):
+        self.broker.drop_submission = True
+        self.tick()
+        client_id, _ = self.broker.submissions[0]
+        self.assertIn("submission_uncertain", [event["event"] for event in self.events])
+        self.tick(at=BREAKOUT + dt.timedelta(minutes=1))
+        self.assertIn("order not found", self.events[-1]["reason"])
+
+        self.assertEqual(self.tick(at=CLOSE - dt.timedelta(minutes=10)), NEXT_OPEN)
+        self.assertEqual(self.events[-2]["event"], "eod_reservation_released")
+        self.assertEqual(self.events[-1]["event"], "eod_flat")
+        self.runner = self.make_runner()
+        record = self.runner.orders[client_id]
+        self.assertEqual(record["status"], "not_found_at_eod")
+        self.assertTrue(record["settled"])
+        portfolio = self.runner.reconcile(NEXT_OPEN.date().isoformat(), cancel_entries=False)
+        self.assertEqual(portfolio["allocated"], 0)
+
     def test_configured_close_window_blocks_dry_run_entries_without_writes(self):
         self.runner = self.make_runner({"eod_close_minutes": 30, "wait_for_open": False}, paper=False)
         self.broker.close = BREAKOUT + dt.timedelta(minutes=30)

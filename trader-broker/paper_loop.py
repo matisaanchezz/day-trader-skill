@@ -273,7 +273,12 @@ class Runner:
                 continue
             parent = self.broker.lookup(client_id, rec.get("broker_id"))
             if parent is None:
-                unsafe.append("order not found: " + client_id)
+                if eod_flat and rec["status"] == "reserved" and not rec.get("broker_id"):
+                    rec.update(status="not_found_at_eod", settled=True, remaining="0")
+                    self.journal.save()
+                    self.log("eod_reservation_released", client_order_id=client_id)
+                else:
+                    unsafe.append("order not found: " + client_id)
                 continue
             qty, status, filled = number(parent["qty"]), parent["status"], number(parent["filled_qty"])
             if (parent["client_order_id"] != client_id or parent["symbol"] != rec["symbol"]
