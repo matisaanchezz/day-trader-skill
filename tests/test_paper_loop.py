@@ -50,8 +50,8 @@ class Broker:
                 "cash": "100000", "buying_power": "200000"}
 
     def list_orders(self, status, after=None):
-        return [row for row in self.orders.values() if status == "all" or row["status"] in loop.ACTIVE
-                ] + (self.extra_orders if status == "all" else [])
+        return [row for row in [*self.orders.values(), *self.extra_orders]
+                if status == "all" or row["status"] in loop.ACTIVE]
 
     def positions(self):
         return self.holdings
@@ -188,13 +188,20 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(self.broker.cancellations, [])
         self.assertEqual(self.events[-1]["reason"], "kill switch is active")
 
-    def test_position_mismatch_and_untracked_closed_orders_block_entries(self):
+    def test_position_mismatch_and_untracked_open_orders_block_entries(self):
         self.broker.holdings = [{"symbol": "TSLA", "qty": "1", "current_price": "365"}]
-        self.broker.extra_orders = [{"id": "external-filled-order", "status": "filled"}]
+        self.broker.extra_orders = [{"id": "external-open-order", "status": "new"}]
         self.tick()
         self.assertIn("positions do not match", self.events[-1]["reason"])
         self.assertIn("untracked orders", self.events[-1]["reason"])
         self.assertEqual(self.broker.submissions, [])
+
+    def test_untracked_terminal_orders_do_not_block_entries_when_flat(self):
+        self.broker.extra_orders = [{"id": "external-" + status, "status": status}
+                                    for status in ("canceled", "expired", "rejected", "filled")]
+        self.tick()
+        self.assertEqual(len(self.broker.submissions), 1)
+        self.assertFalse(any(e["event"] == "halt" for e in self.events))
 
     def test_default_trade_count_and_explicit_per_trade_dollar_limit(self):
         self.runner = self.make_runner({"budget": 20000})

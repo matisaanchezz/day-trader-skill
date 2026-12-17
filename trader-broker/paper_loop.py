@@ -261,8 +261,7 @@ class Runner:
 
     def reconcile(self, day, cancel_entries):
         account = self.checked_account()
-        midnight = entry.eastern_to_utc(dt.datetime.fromisoformat(day))
-        orders = self.broker.list_orders("open") + self.broker.list_orders("all", after=midnight)
+        orders = self.broker.list_orders("open")
         positions = self.broker.positions()
         known, held, reserved, unsafe = set(), {}, Decimal(0), []
         for client_id, rec in self.orders.items():

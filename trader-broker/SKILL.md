@@ -162,7 +162,7 @@ realized loss.
 
 Keep the journal at `trader/state/alpaca-paper.json` (or one stable `--state`
 path per dedicated account). The runner reconciles orders and positions before
-submitting. An unknown order, an unexplained position or a submission whose
+submitting. An unknown open order, an unexplained position or a submission whose
 outcome is still unknown blocks further entries. Check the paper dashboard
 and the JSON-lines output before intervening; do not delete the journal or
 manually trade in the same account while the runner is active. View orders
