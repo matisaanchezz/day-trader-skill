@@ -199,6 +199,23 @@ class PaperLoop(unittest.TestCase):
         self.assertGreater(self.broker.submissions[0][1]["plan"]["max_loss"], 50)
         self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
 
+    def test_configured_budget_covers_pending_and_filled_buys_together(self):
+        self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": 0})
+        self.tick()
+        self.tick("AAPL")
+        first_id, first = self.broker.submissions[0]
+        second = self.broker.submissions[1][1]
+        self.assertEqual([first["qty"], second["qty"]], ["8", "5"])
+        row = self.broker.orders[first_id]
+        row.update(status="filled", filled_qty=first["qty"],
+                   legs=[{"id": "stop", "symbol": "TSLA", "side": "sell", "type": "stop", "status": "new",
+                          "stop_price": first["stop_loss_stop_price"], "qty": first["qty"], "filled_qty": "0"}])
+        self.broker.holdings = [{"symbol": "TSLA", "qty": first["qty"], "current_price": "365",
+                                 "cost_basis": "2913.44"}]
+        self.tick("MSFT")
+        self.assertEqual(len(self.broker.submissions), 2)
+        self.assertEqual(self.events[-1]["event"], "blocked")
+
     def test_stale_data_and_incomplete_range_are_rejected(self):
         self.tick(at=BREAKOUT + dt.timedelta(minutes=5))
         self.assertEqual(self.events[-1]["reason"], "stale breakout")

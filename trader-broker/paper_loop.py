@@ -304,7 +304,10 @@ class Runner:
         if unsafe:
             raise LoopError("; ".join(unsafe))
         cash = min(number(account["cash"]), number(account["buying_power"])) - reserved
-        return {"cash": float(cash), "positions": positions}
+        allocated = reserved
+        if self.cfg.get("budget"):
+            allocated += sum(number(p["cost_basis"]) for p in positions)
+        return {"cash": float(cash), "positions": positions, "allocated": float(allocated)}
 
     def risk_state(self):
         return {"orders": [dict(rec, status="placed", kind="entry", side="buy")
@@ -332,9 +335,10 @@ class Runner:
         if self.paper:
             portfolio = self.reconcile(day, killed or not is_open or bool(window) or closing)
         else:
-            portfolio = {"cash": float(self.cfg.get("budget") or 5000), "positions": []}
-            portfolio["cash"] -= sum(float(r["qty"]) * float(r["limit_price"]) for r in self.orders.values()
-                                     if r["date"] == day)
+            allocated = sum(float(r["qty"]) * float(r["limit_price"]) for r in self.orders.values()
+                            if r["date"] == day)
+            portfolio = {"cash": float(self.cfg.get("budget") or 5000) - allocated,
+                         "positions": [], "allocated": allocated}
         if killed:
             self.log("halt", reason="kill switch is active")
             return
@@ -381,8 +385,10 @@ class Runner:
                                  opening["high"], opening["low"])
             plan = dict(plan, symbol=symbol, date=day, setup="orb", entry_time=trigger["time"])
             cash = portfolio["cash"]
-            sized = size.size_trade(plan, self.cfg, budget=self.cfg.get("budget") or max(1, cash),
-                                    limit=plan["entry"], cash=cash, today=day)
+            budget = self.cfg.get("budget")
+            sizing_cash = min(cash, float(budget) - portfolio["allocated"]) if budget else cash
+            sized = size.size_trade(plan, self.cfg, budget=budget or max(1, cash),
+                                    limit=plan["entry"], cash=sizing_cash, today=day)
         except (size.SizeError, exits.PlanError) as exc:
             self.log("blocked", symbol=symbol, reason=str(exc))
             return
@@ -414,7 +420,9 @@ class Runner:
                    target=order["take_profit_limit_price"], status="reserved", settled=not self.paper, broker_ids=[])
         self.orders[client_id] = rec
         self.journal.save()
-        portfolio["cash"] -= float(rec["qty"]) * float(rec["limit_price"])
+        cost = float(rec["qty"]) * float(rec["limit_price"])
+        portfolio["cash"] -= cost
+        portfolio["allocated"] += cost
         self.log("reserved" if self.paper else "dry_run", client_order_id=client_id, **rec, verdict="PASS")
         if self.paper:
             if self.killed():
