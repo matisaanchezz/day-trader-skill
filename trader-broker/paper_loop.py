@@ -243,6 +243,7 @@ class Runner:
         self.orders = journal.state["orders"]
         self.seen = set()
         self.flat_day = None
+        self.poll_by = None
 
     def log(self, event, **fields):
         self.emit(dict(fields, event=event, at=wire_time(self.clock())))
@@ -407,22 +408,28 @@ class Runner:
             raise LoopError("broker clock is not synchronized")
         return market, stamp
 
+    def eod_start(self, market):
+        return utc(market["next_close"]) - dt.timedelta(minutes=self.cfg["eod_close_minutes"])
+
     def is_closing(self, market, stamp):
-        return (market["is_open"] is True
-                and utc(market["next_close"]) - stamp <= dt.timedelta(minutes=self.cfg["eod_close_minutes"]))
+        return market["is_open"] is True and stamp >= self.eod_start(market)
 
     def run_tick(self, symbols):
+        self.poll_by = None
         market, now = self.market_clock()
         local = entry.to_eastern(now)
         day = local.date().isoformat()
         if market["is_open"] is not True:
+            self.poll_by = utc(market["next_open"])
             if self.paper and self.flat_day != day:
                 try:
                     self.reconcile(day, cancel_entries=True)
                 except LoopError as exc:
                     self.log("halt", reason=str(exc))
-            return utc(market["next_open"]) if self.cfg["wait_for_open"] else None
+            return self.poll_by if self.cfg["wait_for_open"] else None
+        self.poll_by = self.eod_start(market)
         if self.is_closing(market, now):
+            self.poll_by = min(utc(market["next_close"]), now + dt.timedelta(seconds=15))
             if (not self.paper or self.flatten(day)) and self.cfg["wait_for_open"]:
                 return utc(market["next_open"])
             return
@@ -611,7 +618,11 @@ def run(args):
             delay = (next_open - runner.clock()).total_seconds() if next_open else 0
             if delay > 0:
                 runner.log("waiting_for_open", next_open=wire_time(next_open))
-            time.sleep(delay if delay > 0 else args.every)
+            elif runner.poll_by is not None:
+                delay = min(args.every, max(1, (runner.poll_by - runner.clock()).total_seconds()))
+            else:
+                delay = args.every
+            time.sleep(delay)
 
     if args.paper:
         args.state.parent.mkdir(parents=True, exist_ok=True)

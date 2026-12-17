@@ -352,6 +352,31 @@ class PaperLoop(unittest.TestCase):
             self.runner = self.make_runner({"wait_for_open": False}, paper=False)
             self.assertIsNone(self.tick(at=START - dt.timedelta(minutes=5)))
 
+    def test_long_poll_wakes_at_close_window_then_retries_until_flat(self):
+        threshold = CLOSE - dt.timedelta(minutes=10)
+        self.now = threshold - dt.timedelta(minutes=5)
+        self.broker.holdings = [{"symbol": "TSLA", "qty": "2"}]
+
+        def sleep(seconds):
+            if self.now >= threshold + dt.timedelta(seconds=15):
+                raise KeyboardInterrupt
+            self.now += dt.timedelta(seconds=seconds)
+            if self.now > threshold:
+                exit_order = next(iter(self.broker.orders.values()))
+                exit_order.update(status="filled", filled_qty="2")
+                self.broker.holdings = []
+
+        with (patch.object(loop, "Alpaca", return_value=self.broker),
+              patch.object(loop.entry, "utc_now", side_effect=lambda: self.now),
+              patch.object(loop, "emit", side_effect=self.events.append),
+              patch.object(loop.time, "sleep", side_effect=sleep) as wait):
+            self.assertEqual(loop.main(["--paper", "--symbols", "TSLA", "--every", "3600",
+                                        "--state", str(self.state), "--kill-file", str(self.kill)]), 130)
+        self.assertEqual(self.broker.closures, [("TSLA", 2)])
+        self.assertEqual(wait.call_args_list, [call(300), call(15),
+                         call((NEXT_OPEN - threshold).total_seconds() - 15)])
+        self.assertEqual(self.events[-1]["event"], "waiting_for_open")
+
     def test_stale_data_and_incomplete_range_are_rejected(self):
         self.tick(at=BREAKOUT + dt.timedelta(minutes=5))
         self.assertEqual(self.events[-1]["reason"], "stale breakout")
