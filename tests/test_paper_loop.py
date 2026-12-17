@@ -311,6 +311,22 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(self.broker.closures, [])
         self.assertEqual(self.broker.submissions, [])
 
+    def test_eod_attempts_other_positions_after_a_close_rejection(self):
+        self.broker.holdings = [{"symbol": symbol, "qty": "2"} for symbol in ("AAPL", "TSLA")]
+        close = self.broker.close_position
+
+        def close_position(client_id, symbol, qty):
+            if symbol == "AAPL":
+                raise loop.OrderRejected("POST /v2/orders returned HTTP 422")
+            return close(client_id, symbol, qty)
+
+        with patch.object(self.broker, "close_position", side_effect=close_position):
+            self.tick(at=CLOSE - dt.timedelta(minutes=10))
+        self.assertEqual(self.broker.closures, [("TSLA", 2)])
+        self.assertEqual(self.events[-2]["event"], "eod_close_submitted")
+        self.assertEqual(self.events[-1]["event"], "halt")
+        self.assertIn("AAPL: POST /v2/orders returned HTTP 422", self.events[-1]["reason"])
+
     def test_loop_sleeps_to_broker_open_then_runs_open_session(self):
         self.now = START - dt.timedelta(minutes=5)
         market = {"timestamp": loop.wire_time(self.now), "is_open": False, "next_open": loop.wire_time(START)}

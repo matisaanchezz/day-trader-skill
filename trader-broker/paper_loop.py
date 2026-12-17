@@ -359,6 +359,7 @@ class Runner:
         midnight = entry.eastern_to_utc(dt.datetime.fromisoformat(day))
         exits = [o for o in self.broker.list_orders("all", after=midnight)
                  if o["client_order_id"].startswith(prefix) and o["type"] == "market"]
+        failures = []
         for position in positions:
             symbol, qty = position["symbol"], number(position["qty"])
             previous = [o for o in exits if o["symbol"] == symbol]
@@ -368,16 +369,23 @@ class Runner:
                 last = max(previous, key=lambda o: int(o["client_order_id"].rsplit("-", 1)[1]))
                 if (last["side"] != ("sell" if qty > 0 else "buy")
                         or abs(qty) > number(last["qty"]) - number(last["filled_qty"])):
-                    raise LoopError("position does not match the latest end-of-day close fill: " + symbol)
+                    failures.append(symbol + ": position does not match the latest end-of-day close fill")
+                    continue
             market, stamp = self.market_clock()
             if not self.is_closing(market, stamp):
                 raise LoopError("market is no longer in the end-of-day close window")
             client_id = prefix + symbol + "-" + str(len(previous) + 1)
-            ack = self.broker.close_position(client_id, symbol, qty)
-            if not isinstance(ack, dict) or ack.get("client_order_id") != client_id or not ack.get("id"):
-                raise LoopError("invalid end-of-day closure acknowledgement")
+            try:
+                ack = self.broker.close_position(client_id, symbol, qty)
+                if not isinstance(ack, dict) or ack.get("client_order_id") != client_id or not ack.get("id"):
+                    raise LoopError("invalid end-of-day closure acknowledgement")
+            except LoopError as exc:
+                failures.append(f"{symbol}: {exc}")
+                continue
             self.log("eod_close_submitted", symbol=symbol, qty=str(qty), client_order_id=client_id,
                      broker_order_id=ack["id"])
+        if failures:
+            raise LoopError("; ".join(failures))
         return False
 
     def risk_state(self):
