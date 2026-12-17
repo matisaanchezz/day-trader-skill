@@ -302,13 +302,14 @@ def money(x):
 
 # ---------------------------------------------------------------- plan mode (the default)
 
-def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None):
+def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None, spendable_cash=None):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
     limit  the limit price for a limit order (None = market)
     price  a FRESH latest price; a market order is sized at the higher of it and the plan's entry
     cash   the cash in trader/portfolio.json, if there is one
-    today  New York date (YYYY-MM-DD); a plan for another day is refused"""
+    today  New York date (YYYY-MM-DD); a plan for another day is refused
+    spendable_cash  optional additional cash ceiling, already net of broker reserves and buffer"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     if not isinstance(plan, dict):
@@ -361,6 +362,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     if cash is not None and cash - cash_buffer < available - 0.005:
         available = cash - cash_buffer
         cash_note = "cash %s in trader/portfolio.json minus the %s buffer" % (money(cash), money(cash_buffer))
+    if spendable_cash is not None and spendable_cash < available:
+        available = spendable_cash
+        cash_note = "broker cash after reservations and the account buffer: %s" % money(spendable_cash)
     available = max(round(available, 2), 0.0)
 
     limits = []

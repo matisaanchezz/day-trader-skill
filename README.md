@@ -159,12 +159,17 @@ arithmetic. It does not know your situation and it cannot see the future.
 Most people who day trade lose money. You can lose money. Decide for
 yourself, and talk to a licensed professional if you need advice.
 
-**No trade goes through until you say yes.** Only `/trader-broker` can lead to
-an order, and only after `/trader-risk` passes that exact order and you type
-yes for it in the chat. Set your brokerage tool to "Needs approval" in Claude
+**Claude never trades until you say yes.** Only `/trader-broker` can lead to
+an order through Claude, and only after `/trader-risk` passes that exact order
+and you type yes for it in the chat. Set your brokerage tool to "Needs approval" in Claude
 (Customize, Connectors, tool permissions), never "Always allow", so Claude's
 own "Allow once / Deny" card is a second check. No options, margin, short
 selling or leverage unless you turn them on.
+
+**Standalone Alpaca paper loop.** `trader-broker/paper_loop.py` replays
+fixtures or watches Alpaca market data in dry-run mode. Only an explicit
+`--paper` submits orders without per-order prompts, and only to Alpaca's
+paper endpoint. See [paper loop setup and safety](trader-broker/SKILL.md#standalone-alpaca-paper-loop).
 
 **Paper first.** `"paper": true` is the default in `config.example.json`, and
 Alpaca's MCP server defaults to its paper account. Keys live in environment
