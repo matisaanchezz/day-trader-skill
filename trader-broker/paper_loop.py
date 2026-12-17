@@ -383,15 +383,18 @@ class Runner:
                 or not 0 <= (now - bar_end).total_seconds() < step):
             self.log("skip", symbol=symbol, reason="stale breakout")
             return
+        prices = {p["symbol"]: float(number(p["current_price"])) for p in portfolio["positions"]}
+        account, _ = risk.account(self.cfg, portfolio, prices)
+        cash = account["cash"]
+        buffer = risk.cash_buffer(self.cfg, portfolio["gross_cash"], account["values"])
         try:
             plan = exits.compute(trigger["price"], "or_mid", None, "r", Decimal(2),
                                  opening["high"], opening["low"])
             plan = dict(plan, symbol=symbol, date=day, setup="orb", entry_time=trigger["time"])
-            cash = portfolio["cash"]
             budget = self.cfg.get("budget")
             sizing_cash = min(cash, float(budget) - portfolio["allocated"]) if budget else cash
             sized = size.size_trade(plan, self.cfg, budget=budget or max(1, cash),
-                                    limit=plan["entry"], cash=sizing_cash, today=day)
+                                    limit=plan["entry"], cash=sizing_cash, today=day, spendable_cash=cash - buffer)
         except (size.SizeError, exits.PlanError) as exc:
             self.log("blocked", symbol=symbol, reason=str(exc))
             return
@@ -400,7 +403,6 @@ class Runner:
             self.log("blocked", symbol=symbol, reason=sized["refusal"])
             return
         order.update(time_in_force="gtc", client_order_id=client_id)
-        prices = {p["symbol"]: float(number(p["current_price"])) for p in portfolio["positions"]}
         verdict = risk.check([order], self.cfg, portfolio=portfolio, prices=prices, state=self.risk_state(),
                              now=self.clock(), cash_buffer_base=portfolio["gross_cash"])["results"][0]
         if verdict["verdict"] != "PASS":

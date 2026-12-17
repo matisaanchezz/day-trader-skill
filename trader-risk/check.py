@@ -370,6 +370,10 @@ def day_trades(state, today):
 
 # ---------------------------------------------------------------- the check
 
+def cash_buffer(cfg, gross_cash, values):
+    return (gross_cash + sum(values.values())) * float(cfg.get("cash_buffer_pct") or 0) / 100.0
+
+
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
           cash_buffer_base=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
@@ -544,7 +548,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         # account effects, simulated in order
         cash = acct["cash"]
         total = cash + sum(acct["values"].values())
-        buffer_usd = (total + cash_buffer_offset) * float(c.get("cash_buffer_pct") or 0) / 100.0
+        buffer_usd = cash_buffer(c, cash + cash_buffer_offset, acct["values"])
         if value is not None and side == "buy" and kind == "entry":
             after_cash = cash - value
             if after_cash < -CENT and not c.get("allow_margin"):

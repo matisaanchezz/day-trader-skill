@@ -221,11 +221,22 @@ class PaperLoop(unittest.TestCase):
         account = dict(self.broker.account(), cash="6400", buying_power="6400")
         with patch.object(self.broker, "account", return_value=account):
             self.tick()
-            self.tick("AAPL")
+            portfolio = self.runner.reconcile(BREAKOUT.date().isoformat(), cancel_entries=False)
         self.assertEqual(len(self.broker.submissions), 1)
-        self.assertEqual(self.broker.submissions[0][1]["qty"], "8")
-        self.assertEqual(self.events[-1]["event"], "blocked")
-        self.assertIn("cash: leaves $573.12 cash, under your 10% buffer of $640", self.events[-1]["reasons"])
+        order = dict(self.broker.submissions[0][1], symbol="AAPL")
+        self.assertEqual(order["qty"], "8")
+        verdict = loop.risk.check([order], self.runner.cfg, portfolio=portfolio,
+                                  now=BREAKOUT, cash_buffer_base=portfolio["gross_cash"])["results"][0]
+        self.assertEqual(verdict["verdict"], "BLOCK")
+        self.assertIn("cash: leaves $573.12 cash, under your 10% buffer of $640", verdict["reasons"])
+
+    def test_sizes_down_to_the_broker_cash_buffer_without_a_configured_budget(self):
+        self.runner = self.make_runner({"max_position_pct": 100})
+        account = dict(self.broker.account(), cash="6400", buying_power="6400")
+        with patch.object(self.broker, "account", return_value=account):
+            self.tick()
+            self.tick("AAPL")
+        self.assertEqual([order["qty"] for _, order in self.broker.submissions], ["8", "7"])
 
     def test_stale_data_and_incomplete_range_are_rejected(self):
         self.tick(at=BREAKOUT + dt.timedelta(minutes=5))
