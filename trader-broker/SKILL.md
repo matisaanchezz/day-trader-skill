@@ -1,7 +1,7 @@
 ---
 name: trader-broker
 description: >-
-  Order Executor. Sends approved orders to your broker, paper trading by
+  Manual Order Executor. Sends approved orders to your broker, paper trading by
   default, never without your yes. Shows each order as a plain ticket (a
   bracket shows its stop-loss, take-profit and the max loss at the stop)
   plus the exact JSON for Alpaca's place_stock_order, records your yes word
@@ -19,9 +19,9 @@ argument-hint: "[order number]"
 
 # trader-broker
 
-The Order Executor is the only skill in this pack that can lead to a real
-order, so it is the strictest. An order reaches the market only after three
-separate gates, every time, for every order:
+The manual Order Executor is the only skill in this pack that can lead to a
+real-money order, so it is the strictest. It has three separate gates for
+every order:
 
 1. **trader-risk passed this exact order today** (matched by fingerprint).
 2. **The user typed an explicit yes for this one order** in the chat.
@@ -124,6 +124,55 @@ gtc. After the entry fills, the stop-loss and the take-profit wait at the
 broker as two orders that cancel each other. They are day orders too, so they
 end at the close: one more reason to be flat by then.
 
+## Standalone Alpaca paper loop
+
+`paper_loop.py` runs independently of Claude and never calls a live trading
+endpoint. Dry-run is the default. Pass `--paper` explicitly to submit paper
+orders without per-order prompts. This does not change any confirmation
+setting for the manual connector.
+
+Run from the repository root on a Unix-like system:
+
+```bash
+python3 trader-broker/paper_loop.py --replay tests/fixtures/trader-entry/TSLA-2026-10-19-5m.json
+python3 trader-broker/paper_loop.py --symbols TSLA AAPL --feed iex
+python3 trader-broker/paper_loop.py --symbols TSLA AAPL --feed iex --paper
+```
+
+Replay needs no keys or network. It steps through the recorded closed bars
+and logs what the risk gate would have allowed; it does not simulate fills or
+report performance. For Alpaca data or paper orders, use a dedicated paper
+account and set `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` in the runner's
+environment without putting them in chat or source control. Use `--feed sip`
+only if your Alpaca plan provides real-time SIP data. The loop polls closed
+5-minute bars by default (`--interval 1m` is also supported).
+
+The loop reuses the opening-range breakout, midpoint stop, 2R target, bracket
+sizer and `trader-risk` gate. It reads `trader/config.json` when present
+(`--config PATH` overrides it). Defaults are $50 of risk at the stop per entry,
+$150 of cumulative planned risk and 3 entries per New York session. The daily
+limits include reserved orders and are not reset by wins, cancellations or a
+restart. The loop is long-only, cash-funded and limited to US stocks and ETFs.
+Stops can slip; these limits do not guarantee a maximum realized loss.
+
+Keep the journal at `trader/state/alpaca-paper.json` (or one stable `--state`
+path per dedicated account). The runner reconciles orders and positions before
+submitting. An unknown order, an unexplained position or a submission whose
+outcome is still unknown blocks further entries. Check the paper dashboard
+and the JSON-lines output before intervening; do not delete the journal or
+manually trade in the same account while the runner is active.
+
+To halt new entries, run `touch trader/state/alpaca-paper.kill` (or create
+the path passed via `--kill-file`). Keep the loop running to reconcile and
+request cancellation of unfilled bot entries. It will not cancel filled or
+partially filled brackets or flatten positions automatically. Alpaca may not
+activate bracket exits until the whole parent fills; if there is an unprotected
+partial fill, the runner blocks new entries and you must review the paper
+account. Brackets use GTC so protection can stay in place after the close.
+Monitor and manage open positions, including at the close. Remove the kill
+file only after checking the broker state. Ctrl+C stops the process, but it
+does not clear orders or positions at Alpaca.
+
 ## Setup B: Interactive Brokers (connector in Claude's directory)
 
 Interactive Brokers publishes a verified connector: claude.ai/directory/interactive-brokers
@@ -191,7 +240,7 @@ card reads "Claude wants to use Place stock order" with that JSON and two
 buttons: Allow once, Deny. Allow once sends it to the paper account. The
 `why` and the plan stay in the file; they are never sent.
 
-## What it never does
+## What the manual Order Executor never does
 
 - Never places an order without all three gates, and never two orders on one yes.
 - Never places orders from a scheduled or background task: nobody is there to say yes.
@@ -204,7 +253,7 @@ buttons: Allow once, Deny. Allow once sends it to the paper account. The
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
 - Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
-- Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
+- The manual Order Executor places an order only when all three hold: trader-risk
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
   user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
   (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".

@@ -1,0 +1,524 @@
+"""Standalone Alpaca paper ORB runner. It does not use the Claude connector."""
+
+import argparse
+import datetime as dt
+from decimal import Decimal, DecimalException
+import fcntl
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+def load(folder, name):
+    path = Path(__file__).resolve().parent.parent / folder / (name + ".py")
+    spec = importlib.util.spec_from_file_location("paper_" + name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+entry = load("trader-entry", "entry")
+exits = load("trader-exit", "exit")
+size = load("trader-budget", "size")
+risk = load("trader-risk", "check")
+PAPER = "https://paper-api.alpaca.markets"
+DATA = "https://data.alpaca.markets"
+UTC = dt.timezone.utc
+ACTIVE = {"accepted", "pending_new", "new", "partially_filled", "pending_cancel",
+          "held", "accepted_for_bidding", "done_for_day", "stopped", "suspended", "calculated"}
+TERMINAL = {"filled", "canceled", "expired", "rejected"}
+WORKING_STOP = {"new", "partially_filled"}
+
+
+class LoopError(Exception):
+    pass
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def utc(value):
+    value = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value)
+    stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise LoopError("server timestamp has no timezone")
+    return stamp.astimezone(UTC).replace(tzinfo=None)
+
+
+def wire_time(stamp):
+    return stamp.isoformat(timespec="seconds") + "Z"
+
+
+def number(value):
+    n = Decimal(str(value))
+    if not n.is_finite():
+        raise LoopError("non-finite numeric value")
+    return n
+
+
+def config(raw):
+    cfg = dict(risk.DEFAULTS, **raw)
+    if cfg["paper"] is not True:
+        raise LoopError("set paper to true; this runner cannot use a live account")
+    for key in ("max_loss_per_trade_usd", "max_daily_loss_usd", "max_trades_per_day"):
+        integer = key == "max_trades_per_day"
+        value = cfg[key]
+        if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
+                or (integer and value != int(value))):
+            raise LoopError(key + " must be a positive " + ("integer" if integer else "number"))
+    cfg.update(allow_margin=False, allow_short=False, allow_options=False, require_stop=True)
+    return cfg
+
+
+class Alpaca:
+    def __init__(self, feed, paper=False):
+        key, secret = os.getenv("APCA_API_KEY_ID"), os.getenv("APCA_API_SECRET_KEY")
+        if not key or not secret:
+            raise LoopError("set APCA_API_KEY_ID and APCA_API_SECRET_KEY (or use --replay without credentials)")
+        self.headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret,
+                        "Content-Type": "application/json", "Accept": "application/json"}
+        self.opener = build_opener(NoRedirect())
+        self.feed = feed
+        self.paper = paper
+
+    def request(self, host, path, method="GET", params=None, payload=None, missing=False):
+        if method != "GET" and (not self.paper or host != PAPER):
+            raise LoopError("broker writes require --paper")
+        url = host + path + ("?" + urlencode(params) if params else "")
+        data = json.dumps(payload).encode() if payload is not None else None
+        try:
+            with self.opener.open(Request(url, data=data, headers=self.headers, method=method), timeout=10) as resp:
+                body = resp.read()
+                return json.loads(body) if body else None
+        except HTTPError as e:
+            if missing and e.code == 404:
+                return None
+            raise LoopError("%s %s returned HTTP %s" % (method, path.split(":")[0], e.code)) from None
+        except (URLError, OSError, ValueError):
+            raise LoopError("%s request failed or returned invalid JSON" % method) from None
+
+    def clock(self):
+        return self.request(PAPER, "/v2/clock")
+
+    def session_start(self, day):
+        rows = self.request(PAPER, "/v2/calendar", params={"start": day, "end": day})
+        if len(rows) != 1 or rows[0]["date"] != day:
+            raise LoopError("broker calendar disagrees with clock")
+        local_open = dt.datetime.fromisoformat(day + "T" + rows[0]["open"])
+        return entry.eastern_to_utc(local_open)
+
+    def account(self):
+        return self.request(PAPER, "/v2/account")
+
+    def positions(self):
+        return self.request(PAPER, "/v2/positions")
+
+    def list_orders(self, status, after=None):
+        params = {"status": status, "limit": 500, "nested": "false"}
+        if after is not None:
+            params["after"] = wire_time(after)
+        rows = self.request(PAPER, "/v2/orders", params=params)
+        if len(rows) >= 500:
+            raise LoopError("too many orders to reconcile")
+        return rows
+
+    def lookup(self, client_id, order_id=None):
+        if order_id is None:
+            parent = self.request(PAPER, "/v2/orders:by_client_order_id",
+                                  params={"client_order_id": client_id}, missing=True)
+            if parent is None:
+                return None
+            order_id = parent["id"]
+        return self.request(PAPER, "/v2/orders/" + quote(order_id, safe=""),
+                            params={"nested": "true"}, missing=True)
+
+    def chart(self, symbol, start, now, interval):
+        bars, token = [], None
+        params = {"timeframe": "1Min" if interval == "1m" else "5Min", "feed": self.feed,
+                  "adjustment": "raw", "start": wire_time(start), "end": wire_time(now)}
+        for _ in range(10):
+            if token:
+                params["page_token"] = token
+            page = self.request(DATA, "/v2/stocks/%s/bars" % quote(symbol, safe=""), params=params)
+            for bar in page["bars"] or []:
+                stamp = entry.ts_of(utc(bar["t"]))
+                prices = {key: float(number(bar[key])) for key in ("o", "h", "l", "c")}
+                if min(prices.values()) <= 0 or not all(map(math.isfinite, prices.values())):
+                    raise LoopError("invalid bar price")
+                bars.append(dict(prices, t=stamp, v=int(bar["v"])))
+            token = page.get("next_page_token")
+            if not token:
+                return {"symbol": symbol, "bars": bars}
+        raise LoopError("market data exceeded the page limit")
+
+    def submit(self, client_id, order):
+        payload = {key: order[key] for key in ("symbol", "side", "qty", "type", "time_in_force",
+                                               "limit_price", "order_class")}
+        payload.update(client_order_id=client_id,
+                       take_profit={"limit_price": order["take_profit_limit_price"]},
+                       stop_loss={"stop_price": order["stop_loss_stop_price"]})
+        return self.request(PAPER, "/v2/orders", method="POST", payload=payload)
+
+    def cancel(self, order_id):
+        self.request(PAPER, "/v2/orders/" + quote(order_id, safe=""), method="DELETE")
+
+
+class Journal:
+    def __init__(self, path=None):
+        self.path = path
+        self.state = {"account": None, "orders": {}}
+        if path and path.exists():
+            self.state = json.loads(path.read_text(encoding="utf-8"))
+        if set(self.state) != {"account", "orders"} or not isinstance(self.state["orders"], dict):
+            raise LoopError("invalid journal")
+
+    def save(self):
+        if self.path:
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(self.state, stream, sort_keys=True, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.path)
+            fd = os.open(str(self.path.parent), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+class Runner:
+    def __init__(self, broker, journal, cfg, clock, emit, killed=lambda: False, paper=False, interval="5m"):
+        self.broker, self.journal, self.cfg = broker, journal, config(cfg)
+        self.clock, self.emit, self.killed = clock, emit, killed
+        self.paper, self.interval, self.started = paper, interval, clock()
+        self.orders = journal.state["orders"]
+        self.seen = set()
+
+    def log(self, event, **fields):
+        self.emit(dict(fields, event=event, at=wire_time(self.clock())))
+
+    def reconcile(self, day, cancel_entries):
+        account = self.broker.account()
+        if (account["status"] != "ACTIVE" or account["trading_blocked"] is not False
+                or account["account_blocked"] is not False or not account["id"]):
+            raise LoopError("paper account is not active and available for trading")
+        if self.journal.state["account"] is None and not self.orders:
+            self.journal.state["account"] = account["id"]
+            self.journal.save()
+        if self.journal.state["account"] != account["id"]:
+            raise LoopError("journal belongs to a different paper account")
+
+        midnight = entry.eastern_to_utc(dt.datetime.fromisoformat(day))
+        orders = self.broker.list_orders("open") + self.broker.list_orders("all", after=midnight)
+        positions = self.broker.positions()
+        known, held, reserved, unsafe = set(), {}, Decimal(0), []
+        for client_id, rec in self.orders.items():
+            if rec.get("settled"):
+                known.update(rec["broker_ids"])
+                continue
+            parent = self.broker.lookup(client_id, rec.get("broker_id"))
+            if parent is None:
+                unsafe.append("order not found: " + client_id)
+                continue
+            qty, status, filled = number(parent["qty"]), parent["status"], number(parent["filled_qty"])
+            if (parent["client_order_id"] != client_id or parent["symbol"] != rec["symbol"]
+                    or parent["side"] != "buy" or parent["order_class"] != "bracket"
+                    or parent["type"] != "limit" or parent["time_in_force"] != "gtc"
+                    or qty != number(rec["qty"]) or number(parent["limit_price"]) != number(rec["limit_price"])
+                    or not 0 <= filled <= qty or status not in ACTIVE | TERMINAL
+                    or (status == "filled" and filled != qty)):
+                unsafe.append("entry order mismatch: " + client_id)
+                continue
+            known.add(parent["id"])
+            legs = parent.get("legs") or []
+            sold, stop_ok = Decimal(0), False
+            for leg in legs:
+                leg_filled = number(leg["filled_qty"])
+                if (leg["symbol"] != rec["symbol"] or leg["side"] != "sell"
+                        or leg["type"] not in {"limit", "stop"}
+                        or (leg["type"] == "limit" and number(leg["limit_price"]) != number(rec["target"]))
+                        or (leg["type"] == "stop" and number(leg["stop_price"]) != number(rec["stop"]))
+                        or not 0 <= leg_filled <= number(leg["qty"])):
+                    raise LoopError("bracket leg mismatch: " + client_id)
+                known.add(leg["id"])
+                sold += leg_filled
+            remaining = filled - sold
+            for leg in legs:
+                if (leg["type"] == "stop" and leg["status"] in WORKING_STOP
+                        and number(leg["stop_price"]) == number(rec["stop"])
+                        and number(leg["qty"]) - number(leg["filled_qty"]) == remaining):
+                    stop_ok = True
+            if remaining < 0:
+                unsafe.append("bracket sold more than it filled: " + client_id)
+            elif remaining:
+                held[rec["symbol"]] = held.get(rec["symbol"], 0) + remaining
+                if not stop_ok:
+                    unsafe.append("position lacks an active matching stop: " + client_id)
+            if status in ACTIVE:
+                reserved += (qty - filled) * number(rec["limit_price"])
+                if (cancel_entries or rec["date"] != day) and filled == 0 and status != "pending_cancel":
+                    self.broker.cancel(parent["id"])
+                    self.log("cancel_requested", client_order_id=client_id)
+            settled = status in TERMINAL and remaining == 0 and all(leg["status"] in TERMINAL for leg in legs)
+            changes = {"status": status, "filled_qty": str(filled), "remaining": str(remaining), "settled": settled,
+                       "broker_id": parent["id"], "broker_ids": sorted([parent["id"]] + [leg["id"] for leg in legs])}
+            if any(rec.get(key) != value for key, value in changes.items()):
+                rec.update(changes)
+                self.journal.save()
+                self.log("reconciled", client_order_id=client_id, **changes)
+
+        if any(row["id"] not in known for row in orders):
+            unsafe.append("untracked orders")
+        if self.cfg.get("pdt_guard") and number(account["daytrade_count"]) >= 3:
+            unsafe.append("broker day-trade count has reached the PDT guard")
+        actual = {p["symbol"]: number(p["qty"]) for p in positions}
+        if actual != held:
+            unsafe.append("positions do not match reconciled fills")
+        if unsafe:
+            raise LoopError("; ".join(unsafe))
+        cash = min(number(account["cash"]), number(account["buying_power"])) - reserved
+        return {"cash": float(cash), "positions": positions}
+
+    def risk_state(self):
+        return {"orders": [dict(rec, status="placed", kind="entry", side="buy")
+                           for rec in self.orders.values()]}
+
+    def tick(self, symbols):
+        try:
+            self.run_tick(symbols)
+        except (LoopError, risk.RiskError, entry.EntryError) as exc:
+            self.log("halt", reason=str(exc))
+        except (KeyError, TypeError, ValueError, DecimalException, OverflowError, OSError):
+            self.log("halt", reason="invalid data or journal I/O failure")
+
+    def run_tick(self, symbols):
+        now = self.clock()
+        market = self.broker.clock()
+        if abs((utc(market["timestamp"]) - now).total_seconds()) > 30:
+            raise LoopError("broker clock is not synchronized")
+        is_open = market["is_open"] is True
+        local = entry.to_eastern(now)
+        day = local.date().isoformat()
+        window = risk.window_check(local, self.cfg)[0]
+        closing = is_open and (utc(market["next_close"]) - now).total_seconds() <= 300
+        killed = self.killed()
+        if self.paper:
+            portfolio = self.reconcile(day, killed or not is_open or bool(window) or closing)
+        else:
+            portfolio = {"cash": float(self.cfg.get("budget") or 5000), "positions": []}
+            portfolio["cash"] -= sum(float(r["qty"]) * float(r["limit_price"]) for r in self.orders.values()
+                                     if r["date"] == day)
+        if killed:
+            self.log("halt", reason="kill switch is active")
+            return
+        if not is_open or closing or window:
+            return
+        start = self.broker.session_start(day)
+        if entry.to_eastern(start).time() != entry.OPEN:
+            raise LoopError("broker session open does not match ORB session")
+        if now <= start:
+            return
+        for symbol in symbols:
+            if self.consider(symbol, day, start, portfolio):
+                return
+
+    def consider(self, symbol, day, start, portfolio):
+        client_id = "orb-paper-" + day + "-" + symbol
+        if client_id in self.orders or any(p["symbol"] == symbol for p in portfolio["positions"]):
+            return
+        if any(r["symbol"] == symbol and not r.get("settled") for r in self.orders.values()):
+            return
+        chart = self.broker.chart(symbol, start, self.clock(), self.interval)
+        now = self.clock()
+        res = entry.evaluate(chart, now, interval=self.interval, cfg=self.cfg)
+        opening = res["opening_range"]
+        if opening is None or opening["bars"] != opening["of"]:
+            self.log("skip", symbol=symbol, reason="incomplete opening range")
+            return
+        trigger = res["trigger"]
+        if not trigger:
+            return
+        step = entry.INTERVALS[self.interval]
+        bar_end = start + dt.timedelta(seconds=(trigger["bar_index"] + 1) * step)
+        signal = (client_id, bar_end)
+        if signal in self.seen:
+            return
+        self.seen.add(signal)
+        latest = res["_bars"][-1]["slot"]
+        if (bar_end <= self.started or latest != trigger["bar_index"]
+                or not 0 <= (now - bar_end).total_seconds() < step):
+            self.log("skip", symbol=symbol, reason="stale breakout")
+            return
+        try:
+            plan = exits.compute(trigger["price"], "or_mid", None, "r", Decimal(2),
+                                 opening["high"], opening["low"])
+            plan = dict(plan, symbol=symbol, date=day, setup="orb", entry_time=trigger["time"])
+            cash = portfolio["cash"]
+            sized = size.size_trade(plan, self.cfg, budget=self.cfg.get("budget") or max(1, cash),
+                                    limit=plan["entry"], cash=cash, today=day)
+        except (size.SizeError, exits.PlanError) as exc:
+            self.log("blocked", symbol=symbol, reason=str(exc))
+            return
+        order = size.bracket_order(sized)
+        if order is None:
+            self.log("blocked", symbol=symbol, reason=sized["refusal"])
+            return
+        order.update(time_in_force="gtc", client_order_id=client_id)
+        prices = {p["symbol"]: float(number(p["current_price"])) for p in portfolio["positions"]}
+        verdict = risk.check([order], self.cfg, portfolio=portfolio, prices=prices, state=self.risk_state(),
+                             now=self.clock())["results"][0]
+        if verdict["verdict"] != "PASS":
+            self.log("blocked", symbol=symbol, reasons=verdict["reasons"])
+            return
+        if self.killed():
+            raise LoopError("kill switch is active")
+        if self.paper:
+            market = self.broker.clock()
+            stamp = utc(market["timestamp"])
+            if (market["is_open"] is not True or (utc(market["next_close"]) - stamp).total_seconds() <= 300
+                    or abs((stamp - self.clock()).total_seconds()) > 30
+                    or not 0 <= (stamp - bar_end).total_seconds() < step
+                    or risk.window_check(entry.to_eastern(stamp), self.cfg)[0]):
+                raise LoopError("entry window or bar freshness changed before submission")
+            if self.killed():
+                raise LoopError("kill switch is active")
+        rec = {key: order[key] for key in ("symbol", "qty", "limit_price")}
+        rec.update(date=day, max_loss=verdict["max_loss"], stop=order["stop_loss_stop_price"],
+                   target=order["take_profit_limit_price"], status="reserved", settled=not self.paper, broker_ids=[])
+        self.orders[client_id] = rec
+        self.journal.save()
+        portfolio["cash"] -= float(rec["qty"]) * float(rec["limit_price"])
+        self.log("reserved" if self.paper else "dry_run", client_order_id=client_id, **rec, verdict="PASS")
+        if self.paper:
+            if self.killed():
+                rec.update(status="aborted", settled=True)
+                self.journal.save()
+                raise LoopError("kill switch is active")
+            try:
+                ack = self.broker.submit(client_id, order)
+                if not isinstance(ack, dict) or ack.get("client_order_id") != client_id or not ack.get("id"):
+                    raise LoopError("invalid order acknowledgement")
+            except LoopError:
+                self.log("submission_uncertain", client_order_id=client_id)
+                raise
+            rec["broker_id"] = ack["id"]
+            self.journal.save()
+            self.log("submitted", client_order_id=client_id)
+            return True
+
+
+class Replay:
+    def __init__(self, path, clock):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        self.chart_data = entry.parse_chart(json.dumps(doc), "")
+        self.symbol = self.chart_data["symbol"]
+        self.now = clock
+        self.chart_data["data_time"] = None
+
+    def chart(self, symbol, start, now, interval):
+        return self.chart_data
+
+    def clock(self):
+        now = self.now()
+        return {"timestamp": wire_time(now), "is_open": True, "next_close": wire_time(now + dt.timedelta(hours=1))}
+
+    def session_start(self, day):
+        return entry.eastern_to_utc(dt.datetime.combine(dt.date.fromisoformat(day), entry.OPEN))
+
+
+def emit(event):
+    print(json.dumps(event, sort_keys=True), flush=True)
+
+
+def run(args):
+    default_config = Path("trader/config.json")
+    config_path = args.config or (default_config if default_config.exists() else None)
+    raw = json.loads(config_path.read_text(encoding="utf-8")) if config_path else {}
+    interval = args.interval or "5m"
+    killed = lambda: args.kill_file.exists()
+    if args.replay:
+        clock = lambda: now
+        feed = Replay(args.replay, clock)
+        interval = args.interval or feed.chart_data["meta"].get("dataGranularity") or "5m"
+        if interval not in entry.INTERVALS:
+            raise LoopError("replay requires 1m or 5m bars")
+        step = entry.INTERVALS[interval]
+        ends = sorted({entry.utc_of(b["t"] + step) for b in feed.chart_data["bars"] if b["t"] % step == 0})
+        if not ends:
+            raise LoopError("no replay bars")
+        now = ends[0] - dt.timedelta(seconds=step)
+        runner = Runner(feed, Journal(), raw, clock, emit, killed, interval=interval)
+        for now in ends:
+            runner.tick([feed.symbol])
+        runner.log("replay_complete", symbol=feed.symbol, bars=len(ends), proposals=len(runner.orders))
+        return
+    if not args.symbols:
+        raise LoopError("supply --symbols or --replay")
+    symbols = list(dict.fromkeys(s.upper() for s in args.symbols))
+    if not all(risk.TICKER.fullmatch(s) for s in symbols):
+        raise LoopError("only US stock and ETF tickers are supported")
+    broker = Alpaca(args.feed, args.paper)
+
+    def loop(journal):
+        runner = Runner(broker, journal, raw, entry.utc_now, emit, killed, args.paper, interval)
+        runner.log("started", mode="paper" if args.paper else "dry_run", feed=args.feed, symbols=symbols)
+        while True:
+            runner.tick(symbols)
+            if args.once:
+                break
+            time.sleep(args.every)
+
+    if args.paper:
+        args.state.parent.mkdir(parents=True, exist_ok=True)
+        with args.state.with_suffix(args.state.suffix + ".lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise LoopError("journal is already locked by another runner") from None
+            loop(Journal(args.state))
+    else:
+        loop(Journal())
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--paper", action="store_true", help="submit paper orders; omitted means read-only dry run")
+    mode.add_argument("--replay", type=Path, help="replay a saved Yahoo chart fixture without network or credentials")
+    parser.add_argument("--symbols", nargs="+", help="US stocks or ETFs to watch")
+    parser.add_argument("--config", type=Path, help="budget config (default: trader/config.json if present)")
+    parser.add_argument("--state", type=Path, default=Path("trader/state/alpaca-paper.json"))
+    parser.add_argument("--kill-file", type=Path, default=Path("trader/state/alpaca-paper.kill"))
+    parser.add_argument("--feed", choices=("iex", "sip"), default="iex")
+    parser.add_argument("--interval", choices=("1m", "5m"))
+    parser.add_argument("--every", type=int, default=15, help="seconds between polls")
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args(argv)
+    if args.every <= 0:
+        parser.error("--every must be positive")
+    try:
+        run(args)
+        return 0
+    except KeyboardInterrupt:
+        return 130
+    except LoopError as exc:
+        print("paper_loop.py: %s" % exc, file=sys.stderr)
+    except (OSError, ValueError, TypeError, KeyError, DecimalException):
+        print("paper_loop.py: invalid input or journal I/O failure", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
