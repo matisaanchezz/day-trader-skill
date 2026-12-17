@@ -42,6 +42,10 @@ class LoopError(Exception):
     pass
 
 
+class OrderRejected(LoopError):
+    pass
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -103,7 +107,17 @@ class Alpaca:
         except HTTPError as e:
             if missing and e.code == 404:
                 return None
-            raise LoopError("%s %s returned HTTP %s" % (method, path.split(":")[0], e.code)) from None
+            message = "%s %s returned HTTP %s" % (method, path.split(":")[0], e.code)
+            if method == "POST" and path == "/v2/orders" and e.code in {400, 401, 403, 422}:
+                try:
+                    body = json.loads(e.read())
+                    detail = body["message"].lower()
+                    if type(body["code"]) is int and detail and not any(
+                            word in detail for word in ("client_order_id", "client order id", "duplicate", "unique")):
+                        raise OrderRejected(message) from None
+                except (AttributeError, KeyError, OSError, TypeError, ValueError):
+                    pass
+            raise LoopError(message) from None
         except (URLError, OSError, ValueError):
             raise LoopError("%s request failed or returned invalid JSON" % method) from None
 
@@ -410,6 +424,11 @@ class Runner:
                 ack = self.broker.submit(client_id, order)
                 if not isinstance(ack, dict) or ack.get("client_order_id") != client_id or not ack.get("id"):
                     raise LoopError("invalid order acknowledgement")
+            except OrderRejected as exc:
+                rec.update(status="rejected", settled=True)
+                self.journal.save()
+                self.log("rejected", client_order_id=client_id, reason=str(exc))
+                return True
             except LoopError:
                 self.log("submission_uncertain", client_order_id=client_id)
                 raise

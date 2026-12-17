@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from _load import FIX, load
 
@@ -129,6 +130,16 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(len(self.broker.submissions), 1)
         self.assertIn("order not found", self.events[-1]["reason"])
 
+    def test_definitive_rejection_survives_restart_without_blocking_other_symbols(self):
+        with patch.object(self.broker, "submit", side_effect=loop.OrderRejected("POST returned HTTP 422")):
+            self.tick()
+        self.assertEqual(self.events[-1]["event"], "rejected")
+        self.runner = self.make_runner()
+        self.broker.feed.chart_data["bars"][8]["c"] = self.broker.feed.chart_data["bars"][7]["c"]
+        self.tick("TSLA", "AAPL", at=BREAKOUT + dt.timedelta(minutes=5))
+        self.assertEqual([order["symbol"] for _, order in self.broker.submissions], ["AAPL"])
+        self.assertEqual(self.runner.risk_state()["orders"][0]["symbol"], "TSLA")
+
     def test_kill_cancels_unfilled_entry_and_blocks_new_entries(self):
         self.tick()
         self.kill.touch()
@@ -206,6 +217,21 @@ class PaperLoop(unittest.TestCase):
 
 
 class AlpacaAdapter(unittest.TestCase):
+    def test_validation_rejection_is_definitive_but_duplicate_id_is_ambiguous(self):
+        keys = {"APCA_API_KEY_ID": "test-key", "APCA_API_SECRET_KEY": "test-secret"}
+        with patch.dict(os.environ, keys):
+            client = loop.Alpaca("iex", paper=True)
+        for detail, expected in [("invalid stop price", loop.OrderRejected),
+                                 ("client_order_id must be unique", loop.LoopError)]:
+            with self.subTest(detail=detail):
+                body = io.BytesIO(json.dumps({"code": 42210000, "message": detail}).encode())
+                err = HTTPError(loop.PAPER + "/v2/orders", 422, "invalid", {}, body)
+                with patch.object(client.opener, "open", side_effect=err):
+                    with self.assertRaises(loop.LoopError) as failure:
+                        client.request(loop.PAPER, "/v2/orders", method="POST", payload={})
+                self.assertIs(type(failure.exception), expected)
+                self.assertNotIn(detail, str(failure.exception))
+
     def test_timestamp_accepts_alpaca_nanoseconds(self):
         self.assertEqual(loop.utc("2026-10-19T10:15:00.123456789-04:00"), BREAKOUT.replace(microsecond=123456))
 
