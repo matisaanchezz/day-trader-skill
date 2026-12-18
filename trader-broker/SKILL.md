@@ -233,9 +233,14 @@ that draft orders to Needs approval too.
 - By `flat_by` (15:55 New York), anything still open gets closed:
   1. Ask Alpaca how many shares are held: `get_open_position` (read only).
   2. `ticket.py flatten --symbol TSLA --qty 8` writes a market sell for those
-     shares to `trader/orders.json`.
+     shares to `trader/orders.json`. `--qty` is required and comes from the
+     broker, never from `trader/portfolio.json`; if `get_open_position` finds
+     nothing, there is nothing to flatten.
   3. `/trader-risk`. A sell that only closes what the user holds is never
-     blocked by the daily limits or the entry window.
+     blocked by the daily limits or the entry window. The ticket's
+     `broker_qty` (or a fresh `trader/state/positions.json`) is what tells
+     trader-risk the broker holds those shares; without it the sell is
+     blocked as a possible short.
   4. `ticket.py show`, then the user's yes for that one order, as above.
   5. The bracket's stop-loss and take-profit still hold those shares, so
      Alpaca rejects a new sell until they are canceled: `get_orders` (status
