@@ -42,6 +42,7 @@ python3 "${CLAUDE_SKILL_DIR}/check.py" --now "2026-10-19 10:15"  # pin the clock
 | `trader/orders.json` | the proposed orders (trader-budget, or trader-broker's flatten) |
 | `trader/config.json` | the limits (trader-budget ships `config.example.json`) |
 | `trader/portfolio.json` | cash and holdings; if missing, a fresh account funded with the budget |
+| `trader/state/positions.json` | what the broker holds now: `{"as_of": "...Z", "positions": [...]}` with the rows of `get_all_positions`; used only when `as_of` is under 15 minutes old |
 | `trader/prices.json` | a fresh price raises the entry it measures risk from; also values holdings |
 | `trader/state/broker.json` | what was placed today: duplicates, trades per day, daily loss, day trades |
 | `trader/state/risk.json` | the verdicts it writes, with a fingerprint of each exact order |
@@ -61,10 +62,19 @@ purpose, write `"off"`: every report then starts with a WARNING naming it.
 ## Entries and exits
 
 An **entry** opens or adds to a position: a buy, or a sell that would go
-short. An **exit** only reduces what you already hold. Getting out must
-always be possible, so an exit is checked for format, asset and short sales
-only. Every other rule (day limits, entry window, loss, reward:risk, blocked
-list, size, duplicates) turns into a warning for an exit, never a BLOCK.
+short. An **exit** only reduces what you already hold, in
+`trader/portfolio.json` **and** at the broker. Getting out must always be
+possible, so an exit is checked for format, asset and short sales only.
+Every other rule (day limits, entry window, loss, reward:risk, blocked list,
+size, duplicates) turns into a warning for an exit, never a BLOCK.
+
+`portfolio.json` is kept by hand: a bracket stop or target that filled at
+Alpaca without a `ticket.py fill` leaves it showing shares that are gone.
+So a sell is an exit only when the broker confirms the shares: a fresh
+`trader/state/positions.json` (write it from `get_all_positions`), or the
+order's `broker_qty` (`ticket.py flatten --qty`, from `get_open_position`).
+A sell the broker does not confirm is blocked as a short (`allow_short`
+false), with every entry rule on top.
 
 ## The checks
 
@@ -75,7 +85,7 @@ batch that is fine order by order but breaks a limit together is caught.
 | --- | --- |
 | format | no symbol, side not buy or sell, both or neither of qty and notional, a notional order that is not market + day (Alpaca's rule), a limit order with no limit price; a bracket that is not whole shares, not `day` or `gtc`, or misses its stop-loss or take-profit |
 | asset | an option symbol while `allow_options` is false; crypto or anything that is not a US stock or ETF ticker |
-| short | a sell of more than you hold (`allow_short` false) |
+| short | a sell of more than you hold, or of shares the broker does not confirm (`allow_short` false) |
 | blocked | (entries) the ticker is on the `blocked` list |
 | size | (entries) under `min_order_usd` or over `max_order_usd` |
 | position | (entries) the stock would be over `max_position_pct` of the account |

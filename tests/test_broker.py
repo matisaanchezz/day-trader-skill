@@ -135,7 +135,8 @@ class Flow(unittest.TestCase):
     def run_risk(self, now=NOW):
         with redirect_stdout(io.StringIO()):
             return check.main(["--orders", self.orders, "--config", self.cfg, "--portfolio", self.pf,
-                               "--prices", self.none, "--state", self.state, "--now", now, "--out", self.risk])
+                               "--prices", self.none, "--state", self.state, "--positions", self.none, "--now", now,
+                               "--out", self.risk])
 
     def state_doc(self):
         with open(self.state) as fh:
@@ -264,7 +265,7 @@ class Flow(unittest.TestCase):
         run(self.args("result", "--index", "1", "--status", "placed", "--broker-id", "abc",
                       "--filled-qty", "8", "--filled-price", "364.20", "--portfolio", self.pf))
         late = "2026-10-19 15:55"
-        code, text, _ = run(["flatten", "--symbol", "TSLA", "--orders", self.orders, "--portfolio", self.pf,
+        code, text, _ = run(["flatten", "--symbol", "TSLA", "--qty", "8", "--orders", self.orders,
                              "--plan", PLAN_PATH, "--config", self.cfg, "--now", late])
         self.assertEqual(code, 0)
         self.assertIn("SELL 8 shares of TSLA, market order, good for today (flat by 15:55 New York)", text)
@@ -288,17 +289,48 @@ class Flow(unittest.TestCase):
             pf = json.load(fh)
         self.assertEqual((pf["cash"], pf["positions"]), (5015.2, []))
         self.assertEqual(check.day_trades(self.state_doc(), TODAY), (1, ["2026-10-19 TSLA"]))
-        code, _, err = run(["flatten", "--symbol", "TSLA", "--orders", self.orders, "--portfolio", self.pf,
-                            "--now", late])
+        code, _, err = run(["flatten", "--symbol", "TSLA", "--orders", self.orders, "--now", late])
         self.assertEqual(code, 1)
-        self.assertIn("nothing to flatten", err)
+        self.assertIn("flatten needs --qty", err)
+        self.assertIn("get_open_position TSLA", err)
 
     def test_flatten_with_the_broker_qty(self):
         code, text, _ = run(["flatten", "--symbol", "tsla", "--qty", "8", "--orders", self.orders,
-                             "--portfolio", self.none, "--plan", self.none, "--config", self.cfg, "--now", NOW])
+                             "--plan", self.none, "--config", self.cfg, "--now", NOW])
         self.assertEqual(code, 0)
-        self.assertNotIn("Check it against get_open_position", text)
-        self.assertEqual(run(["flatten", "--symbol", "TSLA", "--qty", "0", "--orders", self.orders])[0], 1)
+        with open(self.orders) as fh:
+            order = json.load(fh)["orders"][0]
+        self.assertEqual((order["qty"], order["broker_qty"]), ("8", "8"))
+        self.assertNotIn("broker_qty", ticket.tool_input(order))
+        code, _, err = run(["flatten", "--symbol", "TSLA", "--qty", "0", "--orders", self.orders])
+        self.assertEqual(code, 1)
+        self.assertIn("nothing to flatten", err)
+
+    def test_flatten_after_an_unrecorded_stop_does_not_short(self):
+        # portfolio.json still shows the 8 shares the bracket's stop sold at the broker
+        self.run_risk()
+        run(self.args("approve", "--index", "1", "--reply", "yes"))
+        run(self.args("result", "--index", "1", "--status", "placed", "--broker-id", "abc",
+                      "--filled-qty", "8", "--filled-price", "364.20", "--portfolio", self.pf))
+        late = "2026-10-19 15:50"
+        positions = os.path.join(self.d, "positions.json")
+        with open(positions, "w") as fh:
+            json.dump({"as_of": "2026-10-19T19:49:00Z", "positions": []}, fh)
+        self.assertEqual(run(["flatten", "--symbol", "TSLA", "--qty", "8", "--orders", self.orders,
+                              "--plan", PLAN_PATH, "--config", self.cfg, "--now", late])[0], 0)
+        with redirect_stdout(io.StringIO()):
+            code = check.main(["--orders", self.orders, "--config", self.cfg, "--portfolio", self.pf,
+                               "--prices", self.none, "--state", self.state, "--positions", positions,
+                               "--now", late, "--out", self.risk])
+        self.assertEqual(code, 1)
+        with open(self.risk) as fh:
+            r = json.load(fh)["results"][0]
+        self.assertEqual((r["verdict"], r["kind"]), ("BLOCK", "entry"))
+        self.assertIn("short: the broker holds 0 TSLA shares, portfolio.json says 8", " ".join(r["reasons"]))
+        code, text, _ = run(self.args("show", now=late))
+        self.assertEqual(code, 1)
+        self.assertIn("BLOCKED by trader-risk: short: the broker holds 0 TSLA shares", text)
+        self.assertEqual(run(self.args("approve", "--index", "1", "--reply", "yes", now=late))[0], 1)
 
     def test_an_edited_order_is_not_ready(self):
         self.run_risk()

@@ -8,15 +8,22 @@ Each order gets PASS or BLOCK with the reasons. Orders are checked in file
 order as if each PASS had filled, so buys that are fine one by one but break
 a limit together are caught.
 
+The broker's positions (trader/state/positions.json, from get_all_positions,
+with its "as_of" time) say what you really hold; portfolio.json is kept by
+hand and misses a bracket stop or target that filled without a ticket.py fill.
+
     python3 check.py                                 # the trader/ files, writes trader/state/risk.json
     python3 check.py --now "2026-10-19 10:15"        # pin the clock (New York time)
     python3 check.py --orders trader/orders.json --json
     python3 check.py --no-write                      # check without recording the verdicts
 
 Entries and exits. An ENTRY opens or adds to a position (a buy, or a sell
-that would go short). An EXIT only reduces what you hold. Getting out must
-always be possible: an exit is checked for format, asset and short sales
-only; every other rule turns into a warning for it.
+that would go short). An EXIT only reduces what you hold, in portfolio.json
+AND at the broker: a fresh trader/state/positions.json, or the order's
+"broker_qty" (ticket.py flatten --qty, from get_open_position). Getting out
+must always be possible: an exit is checked for format, asset and short sales
+only; every other rule turns into a warning for it. A sell of shares the
+broker does not confirm is not an exit: it is blocked as a possible short.
 
 What blocks an order (every order):
 
@@ -26,7 +33,8 @@ What blocks an order (every order):
                 that is not whole shares, not day / gtc, or misses a leg
   asset         options (OCC symbols) unless "allow_options": true; crypto
                 and anything that is not a stock or ETF
-  short         selling more than you hold, unless "allow_short": true
+  short         selling more than you hold, or shares the broker does not
+                confirm, unless "allow_short": true
 
 What blocks an entry (on top):
 
@@ -432,12 +440,14 @@ def cash_buffer(cfg, gross_cash, values):
 
 
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
-          cash_buffer_base=None):
+          cash_buffer_base=None, broker_positions=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
     now          naive UTC (default: the real clock); its New York date is "today"
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh
-    cash_buffer_base  gross cash for buffer sizing if portfolio cash is already reduced by reservations"""
+    cash_buffer_base  gross cash for buffer sizing if portfolio cash is already reduced by reservations
+    broker_positions  {SYM: signed qty} the broker holds now (a missing symbol = 0); None = unknown,
+                      then only an order's own "broker_qty" confirms a sell as an exit"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     off = validate_config(c)
@@ -462,6 +472,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
     win_reasons, win_warns = window_check(now_et, c)
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
+    broker = {str(k).upper(): float(v) for k, v in (broker_positions or {}).items() if _f(v) is not None}
     seen = set()
     results = []
     batch_entries, batch_loss = 0, 0.0
@@ -581,17 +592,23 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if ref:
                 value = q * ref
 
-        # entry or exit
+        # entry or exit: an exit only reduces what portfolio.json AND the broker hold
         held = acct["shares"].get(sym, 0.0)
         held_value = acct["values"].get(sym, 0.0)
-        exiting = False
-        if side == "sell" and held > 1e-9:
-            if q is not None:
-                exiting = q <= held + 1e-9
-            elif value is not None:
-                exiting = value <= held_value + CENT
-        elif side == "buy" and held < -1e-9 and q is not None:
-            exiting = q <= -held + 1e-9
+        if broker_positions is None and sym not in broker and _f(o.get("broker_qty")) is not None:
+            broker[sym] = _f(o.get("broker_qty"))
+        at_broker = broker.get(sym, 0.0 if broker_positions is not None else None)
+
+        def reduces(n, n_value):
+            if side == "sell" and n > 1e-9:
+                if q is not None:
+                    return q <= n + 1e-9
+                return value is not None and value <= n_value + CENT
+            return side == "buy" and n < -1e-9 and q is not None and q <= -n + 1e-9
+
+        local_exit = reduces(held, held_value)
+        exiting = local_exit and at_broker is not None and reduces(at_broker, held_value * at_broker / held)
+        unconfirmed = local_exit and not exiting
         kind = "exit" if exiting else "entry"
         if kind == "entry" and value is None and q:
             later.append("price: no price for %s to size a %s-share order; add it to "
@@ -636,6 +653,15 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if over and not c.get("allow_short"):
                 reasons.append("short: selling more %s than you hold (%s shares); short selling is off. "
                                "If you bought it, record the fill first (ticket.py fill)" % (sym, _num(held)))
+            elif unconfirmed and at_broker is None and not c.get("allow_short"):
+                reasons.append("short: the %s %s shares in portfolio.json are not confirmed at the broker; "
+                               "short selling is off. Check get_open_position %s and pass that qty "
+                               "(ticket.py flatten --qty), or the broker's positions (--positions)"
+                               % (_num(held), sym, sym))
+            elif unconfirmed and not c.get("allow_short"):
+                reasons.append("short: the broker holds %s %s shares, portfolio.json says %s; short selling "
+                               "is off. Record what filled at the broker (ticket.py fill) and check again"
+                               % (_num(at_broker), sym, _num(held)))
 
         # day-trade checks: stop, loss, reward:risk, daily loss, trades, window, pdt
         max_loss = risk_ps = rr = stop = target = None
@@ -754,13 +780,19 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     acct["shares"][sym] = held - q
                 elif ref and value is not None:
                     acct["shares"][sym] = held - value / ref
+            n = q if q is not None else (value / ref if ref and value is not None else None)
+            if at_broker is not None and n is not None:
+                if side == "sell":
+                    broker[sym] = at_broker - n
+                elif at_broker < 0:              # a buy that has not filled confirms no shares
+                    broker[sym] = min(at_broker + n, 0.0)
         results.append({
             "index": i, "symbol": sym, "side": side, "kind": kind,
             "amount": money(_f(notional) or 0) if notional is not None else ("%s shares" % qty),
             "value_usd": round(value, 2) if value is not None else None,
             "entry_ref": round(ref, 2) if ref else None, "entry_ref_from": ref_from,
             "stop": stop, "target": target, "risk_per_share": risk_ps, "max_loss": max_loss,
-            "reward_risk": rr, "fingerprint": fingerprint(o), "verdict": verdict,
+            "reward_risk": rr, "held_at_broker": at_broker, "fingerprint": fingerprint(o), "verdict": verdict,
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
@@ -838,6 +870,30 @@ def load_prices(pdoc):
     return out, times
 
 
+def load_positions(pdoc, now):
+    """positions.json ({"as_of": time, "positions": get_all_positions rows}) -> ({SYM: signed qty} or None,
+    warnings). Used only when as_of is under FRESH_MINUTES old."""
+    if pdoc is None:
+        return None, []
+    rows = pdoc.get("positions") if isinstance(pdoc, dict) else None
+    as_of = parse_utc(pdoc.get("as_of")) if isinstance(pdoc, dict) else None
+    if not isinstance(rows, list) or as_of is None:
+        return None, ["the broker positions file needs \"as_of\" and a \"positions\" list: not used"]
+    age = (now - as_of).total_seconds()
+    if not -60 <= age <= FRESH_MINUTES * 60:
+        return None, ["the broker positions are from %s UTC, not the last %d minutes: not used"
+                      % (as_of.strftime("%Y-%m-%d %H:%M"), FRESH_MINUTES)]
+    out = {}
+    for p in rows:
+        sym = str((p or {}).get("symbol") or "").strip().upper()
+        n = _f((p or {}).get("qty"))
+        if not sym or n is None:
+            raise RiskError("a broker position needs a symbol and a qty, got %r" % (p,))
+        n = -abs(n) if str(p.get("side", "")).lower() == "short" else n
+        out[sym] = out.get(sym, 0.0) + n
+    return out, []
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Check proposed orders against your limits (trader-risk).")
     ap.add_argument("--orders", default="trader/orders.json")
@@ -846,6 +902,8 @@ def main(argv=None):
                     help="your account; if missing, a fresh account funded with the budget")
     ap.add_argument("--prices", default="trader/prices.json")
     ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed today")
+    ap.add_argument("--positions", default="trader/state/positions.json",
+                    help="what the broker holds now: {\"as_of\": time, \"positions\": get_all_positions}")
     ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
     ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
     ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")
@@ -865,7 +923,9 @@ def main(argv=None):
         pdoc = read_json(a.prices, "prices", required=False) or {}
         prices, times = load_prices(pdoc)
         state = read_json(a.state, "broker state", required=False)
-        res = check(orders, cfg, portfolio, prices, state, a.today, now, times)
+        held, pos_warn = load_positions(read_json(a.positions, "broker positions", required=False), now)
+        res = check(orders, cfg, portfolio, prices, state, a.today, now, times, broker_positions=held)
+        res["warnings"].extend(pos_warn)
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
         if not a.no_write:

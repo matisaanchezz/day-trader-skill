@@ -122,7 +122,8 @@ class TheReel(unittest.TestCase):
             buf = io.StringIO()
             with redirect_stdout(buf):
                 code = check.main(["--orders", TSLA_PATH, "--config", CFG_PATH, "--portfolio", none,
-                                   "--prices", none, "--state", none, "--now", NOW, "--out", out])
+                                   "--prices", none, "--state", none, "--positions", none, "--now", NOW,
+                                   "--out", out])
             text = buf.getvalue()
             self.assertEqual(code, 0)
             self.assertIn("PASS  #1 buy TSLA 8 shares, entry", text)
@@ -306,29 +307,34 @@ class Exits(unittest.TestCase):
     PF = {"cash": 2086.56, "positions": [{"ticker": "TSLA", "shares": 8,
                                            "lots": [{"date": TODAY, "shares": 8, "cost": 2913.44}]}]}
     SELL = {"symbol": "TSLA", "side": "sell", "qty": "8", "type": "market", "time_in_force": "day"}
+    BROKER = {"TSLA": 8}
 
     def test_getting_out_is_never_blocked_by_the_day_limits(self):
         full = {"orders": [placed("TSLA"), placed("AMD"), placed("NVDA")] +
                           [placed("T%d" % i, max_loss=1) for i in range(6)] +
                           [placed("TSLA", side="sell", kind="exit", max_loss=None)]}
         c = cfg(blocked=["TSLA"], max_order_usd=100, max_daily_loss_usd=50)
-        res = check.check([self.SELL], c, portfolio=self.PF, state=full, now=at("2026-10-19 15:58"))
+        res = check.check([self.SELL], c, portfolio=self.PF, state=full, now=at("2026-10-19 15:58"),
+                          broker_positions=self.BROKER)
         r = res["results"][0]
         self.assertEqual((r["verdict"], r["kind"]), ("PASS", "exit"), r["reasons"])
         why = warnings(res)
         for word in ("blocked:", "duplicate:", "daily limit:"):
             self.assertIn("exit, not blocked: " + word, why)
         self.assertNotIn("price", why)
-        res = check.check([self.SELL], cfg(), portfolio=self.PF, now=at("2026-10-17 12:00"))
+        res = check.check([self.SELL], cfg(), portfolio=self.PF, now=at("2026-10-17 12:00"),
+                          broker_positions=self.BROKER)
         self.assertEqual(verdicts(res), ["PASS"])
 
     def test_a_partial_exit_and_the_rest(self):
         half = dict(self.SELL, qty="4")
-        res = check.check([half, half], cfg(), portfolio=self.PF, prices={"TSLA": 366.0}, now=at(NOW))
+        res = check.check([half, half], cfg(), portfolio=self.PF, prices={"TSLA": 366.0}, now=at(NOW),
+                          broker_positions=self.BROKER)
         self.assertEqual(verdicts(res), ["PASS", "PASS"])
         self.assertEqual([r["kind"] for r in res["results"]], ["exit", "exit"])
         self.assertIn("exit, not blocked: duplicate", warnings(res, 1))
-        res = check.check([half, half, half], cfg(), portfolio=self.PF, prices={"TSLA": 366.0}, now=at(NOW))
+        res = check.check([half, half, half], cfg(), portfolio=self.PF, prices={"TSLA": 366.0}, now=at(NOW),
+                          broker_positions=self.BROKER)
         self.assertEqual(verdicts(res), ["PASS", "PASS", "BLOCK"])
         self.assertIn("short:", reasons(res, 2))
 
@@ -340,10 +346,80 @@ class Exits(unittest.TestCase):
         res = check.check([self.SELL], cfg(), now=at(NOW))
         self.assertIn("record the fill first", reasons(res))
 
-    def test_buy_then_sell_in_one_batch(self):
+    def test_a_buy_in_the_batch_is_not_shares_at_the_broker(self):
         res = check.check([tsla(), self.SELL], cfg(), now=at(NOW))
-        self.assertEqual(verdicts(res), ["PASS", "PASS"])
-        self.assertEqual(res["results"][1]["kind"], "exit")
+        self.assertEqual(verdicts(res), ["PASS", "BLOCK"])
+        self.assertEqual(res["results"][1]["kind"], "entry")
+        self.assertIn("not confirmed at the broker", reasons(res, 1))
+        res = check.check([tsla(), self.SELL], cfg(), now=at(NOW), broker_positions={})
+        self.assertIn("the broker holds 0 TSLA shares", reasons(res, 1))
+
+    def test_a_stale_portfolio_cannot_open_a_short(self):
+        # the bracket's stop filled at Alpaca and nobody ran ticket.py fill: 8 shares here, 0 at the broker
+        late = at("2026-10-19 15:55")
+        c = cfg(blocked=["TSLA"])
+        for broker in ({}, {"TSLA": 0}, {"AAPL": 3}):
+            res = check.check([self.SELL], c, portfolio=self.PF, now=late, broker_positions=broker)
+            r = res["results"][0]
+            self.assertEqual((r["verdict"], r["kind"], r["held_at_broker"]), ("BLOCK", "entry", 0.0), broker)
+            self.assertIn("short: the broker holds 0 TSLA shares, portfolio.json says 8", reasons(res))
+            self.assertIn("blocked: TSLA is on your blocked list", reasons(res))
+        res = check.check([self.SELL], c, portfolio=self.PF, now=late)
+        self.assertEqual(verdicts(res), ["BLOCK"])
+        self.assertIn("short: the 8 TSLA shares in portfolio.json are not confirmed at the broker", reasons(res))
+        res = check.check([dict(self.SELL, qty="4")], c, portfolio=self.PF, now=late, broker_positions={"TSLA": 3})
+        self.assertIn("the broker holds 3 TSLA shares", reasons(res))
+        res2 = check.check([self.SELL], cfg(blocked=["TSLA"], allow_short=True), portfolio=self.PF, now=late,
+                           broker_positions={})
+        self.assertNotIn("short:", reasons(res2))
+        self.assertEqual(res2["results"][0]["kind"], "entry")
+        self.assertIn("window:", reasons(res2))
+
+    def test_the_flatten_ticket_carries_the_broker_qty(self):
+        late = at("2026-10-19 15:55")
+        sell = dict(self.SELL, broker_qty="8")
+        res = check.check([sell], cfg(), portfolio=self.PF, now=late)
+        self.assertEqual((verdicts(res), res["results"][0]["kind"]), (["PASS"], "exit"))
+        res = check.check([sell, sell], cfg(), portfolio=dict(self.PF, positions=[dict(self.PF["positions"][0],
+                                                                                       shares=16)]), now=late)
+        self.assertEqual(verdicts(res), ["PASS", "BLOCK"])
+        self.assertIn("the broker holds 0 TSLA shares", reasons(res, 1))
+        # the broker's own positions win over the ticket's qty
+        res = check.check([sell], cfg(), portfolio=self.PF, now=late, broker_positions={})
+        self.assertIn("the broker holds 0 TSLA shares", reasons(res))
+
+    def test_the_broker_positions_file(self):
+        now = at(NOW)
+        doc = {"as_of": "2026-10-19T14:10:00Z",
+               "positions": [{"symbol": "TSLA", "qty": "8", "side": "long"}, {"symbol": "amd", "qty": "5",
+                                                                              "side": "short"}]}
+        self.assertEqual(check.load_positions(doc, now), ({"TSLA": 8.0, "AMD": -5.0}, []))
+        self.assertEqual(check.load_positions(None, now), (None, []))
+        held, warn = check.load_positions(dict(doc, as_of="2026-10-19T13:00:00Z"), now)
+        self.assertIsNone(held)
+        self.assertIn("not the last 15 minutes: not used", warn[0])
+        held, warn = check.load_positions(doc["positions"], now)
+        self.assertIsNone(held)
+        self.assertIn("needs \"as_of\"", warn[0])
+        with self.assertRaises(check.RiskError):
+            check.load_positions(dict(doc, positions=[{"symbol": "TSLA"}]), now)
+        with tempfile.TemporaryDirectory() as d:
+            paths = {k: os.path.join(d, k + ".json") for k in ("orders", "portfolio", "positions")}
+            for k, v in (("orders", {"orders": [self.SELL]}), ("portfolio", self.PF),
+                         ("positions", dict(doc, positions=[]))):
+                with open(paths[k], "w") as fh:
+                    json.dump(v, fh)
+            base = ["--orders", paths["orders"], "--config", CFG_PATH, "--portfolio", paths["portfolio"],
+                    "--prices", os.path.join(d, "none"), "--state", os.path.join(d, "none"), "--now", NOW,
+                    "--no-write", "--positions", paths["positions"]]
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(check.main(base), 1)
+            self.assertIn("short: the broker holds 0 TSLA shares", buf.getvalue())
+            with open(paths["positions"], "w") as fh:
+                json.dump(doc, fh)
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(check.main(base), 0)
 
 
 class V1Checks(unittest.TestCase):
@@ -432,12 +508,16 @@ class V1Checks(unittest.TestCase):
         self.assertIn("short:", " ".join(r["reasons"]))
         sell["qty"] = "3"
         r = check.check([sell], v1(), portfolio=self.PF, prices=PRICES, today=V1_TODAY)["results"][0]
+        self.assertIn("not confirmed at the broker", " ".join(r["reasons"]))
+        r = check.check([sell], v1(), portfolio=self.PF, prices=PRICES, today=V1_TODAY,
+                        broker_positions={"KO": 7.8571})["results"][0]
         self.assertEqual(r["verdict"], "PASS")
 
     def test_a_sell_frees_cash_for_a_later_buy(self):
         orders = [{"symbol": "KO", "side": "sell", "qty": "5", "type": "market", "time_in_force": "day"},
                   buy("BAC", 450)]
-        res = check.check(orders, v1(max_position_pct=100), portfolio=self.PF, prices=PRICES, today=V1_TODAY)
+        res = check.check(orders, v1(max_position_pct=100), portfolio=self.PF, prices=PRICES, today=V1_TODAY,
+                          broker_positions={"KO": 7.8571})
         self.assertEqual(verdicts(res), ["PASS", "PASS"])
         res = check.check([buy("BAC", 450)], v1(max_position_pct=100), portfolio=self.PF, prices=PRICES,
                           today=V1_TODAY)
