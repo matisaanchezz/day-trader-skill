@@ -285,7 +285,7 @@ class Rules(unittest.TestCase):
         rings, st = self.at("2026-10-19 15:55", rules)
         self.assertEqual(len(rings), 1)
         self.assertIn("Flat by close: it is 15:55 New York (set for 15:55), the market closes at 16:00", rings[0]["message"])
-        self.assertIn("trader-broker flatten --symbol TSLA", rings[0]["message"])
+        self.assertIn("get_open_position TSLA for the shares, then trader-broker flatten --symbol TSLA --qty", rings[0]["message"])
         self.assertEqual(self.at("2026-10-19 15:59", rules, st)[0], [])
         rings, _ = self.at("2026-10-19 16:10", rules)
         self.assertIn("the market has closed", rings[0]["message"])

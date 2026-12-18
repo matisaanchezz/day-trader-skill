@@ -131,7 +131,8 @@ At 3:55 PM:
 
 ```
 ALERT Flat by close: it is 15:55 New York (set for 15:55), the market closes at 16:00. If TSLA is still
-open, close it: trader-broker flatten --symbol TSLA builds the sell ticket, then trader-risk and your yes.
+open, close it: get_open_position TSLA for the shares, then trader-broker flatten --symbol TSLA --qty <those
+shares> builds the sell ticket, then trader-risk and your yes.
 ```
 
 It rings once. The next morning the plan's three alerts are no longer
