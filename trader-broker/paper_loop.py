@@ -307,7 +307,8 @@ class Runner:
             if eod_flat and terminal and remaining >= 0:
                 remaining = Decimal(0)
             for leg in legs:
-                if (leg["type"] == "stop" and leg["status"] in WORKING_STOP
+                if (leg["type"] == "stop"
+                        and (leg["status"] in WORKING_STOP or (leg["status"] == "held" and status == "filled"))
                         and number(leg["stop_price"]) == number(rec["stop"])
                         and number(leg["qty"]) - number(leg["filled_qty"]) == remaining):
                     stop_ok = True
