@@ -1,3 +1,4 @@
+import datetime
 import io
 import json
 import os
@@ -260,6 +261,69 @@ class Flow(unittest.TestCase):
         self.run_risk(now="2026-10-16 10:15")
         code, text, _ = run(self.args("show", "--index", "1"))
         self.assertIn("not today", text)
+
+    def real_args(self, *extra):
+        return list(extra) + ["--orders", self.orders, "--config", self.cfg, "--risk", self.risk,
+                              "--state", self.state]
+
+    def real_ny(self):
+        return ticket.to_eastern(ticket.parse_now(None))
+
+    def edit_risk(self, **over):
+        with open(self.risk) as fh:
+            doc = json.load(fh)
+        doc.update(over)
+        for k, v in over.items():
+            if v is None:
+                del doc[k]
+        with open(self.risk, "w") as fh:
+            json.dump(doc, fh)
+
+    def test_a_pinned_clock_check_is_not_ready_on_the_real_clock(self):
+        ny = self.real_ny()
+        self.assertEqual(self.run_risk(now=ny.strftime("%Y-%m-%d") + " 10:15"), 0)
+        with open(self.risk) as fh:
+            self.assertTrue(json.load(fh)["simulated"])
+        code, text, _ = run(self.real_args("show"))
+        self.assertEqual(code, 1)
+        self.assertIn("NOT READY: the risk check ran on a pinned clock", text)
+        code, text, _ = run(self.real_args("show", "--index", "1", "--json"))
+        self.assertFalse(json.loads(text)["ready"])
+        code, _, err = run(self.real_args("approve", "--index", "1", "--reply", "yes"))
+        self.assertEqual(code, 1)
+        self.assertIn("not ready", err)
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_a_check_whose_clock_is_not_when_it_ran_is_not_ready(self):
+        ny = self.real_ny()
+        self.run_risk(now=ny.strftime("%Y-%m-%d") + " 10:15")
+        real = ny.strftime("%Y-%m-%d %H:%M")
+        self.edit_risk(simulated=None, now_new_york=(ny - datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M"))
+        code, text, _ = run(self.real_args("show", "--index", "1"))
+        self.assertEqual(code, 1)
+        self.assertIn("on a clock set to", text)
+        self.edit_risk(now_new_york=real, checked_at=None)
+        self.assertIn("does not say when it ran", run(self.real_args("show", "--index", "1"))[1])
+        self.edit_risk(checked_at=ticket.parse_now(None).strftime("%Y-%m-%dT%H:%M:%SZ"), simulated=False)
+        code, text, _ = run(self.real_args("show", "--index", "1"))
+        self.assertEqual(code, 0)
+        self.assertIn("READY: trader-risk PASS", text)
+
+    def test_a_yes_on_a_pinned_clock_is_a_rehearsal(self):
+        self.run_risk()
+        code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        self.assertEqual(code, 0)
+        self.assertIn("REHEARSAL", text)
+        self.assertNotIn("Now call place_stock_order", text)
+        self.assertTrue(self.state_doc()["orders"][-1]["simulated"])
+
+    def test_a_fill_cannot_be_dated_after_today(self):
+        code, _, err = run(["fill", "--symbol", "KO", "--side", "buy", "--qty", "1", "--price", "90",
+                            "--date", "2026-10-20", "--now", NOW, "--portfolio", self.pf, "--config", self.cfg,
+                            "--state", self.state])
+        self.assertEqual(code, 1)
+        self.assertIn("after today", err)
+        self.assertFalse(os.path.exists(self.state))
 
     def test_blocked_orders_are_never_ready(self):
         self.assertEqual(self.run_risk(now="2026-10-19 09:40"), 1)

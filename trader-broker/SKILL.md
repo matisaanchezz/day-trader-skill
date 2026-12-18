@@ -44,13 +44,17 @@ python3 "${CLAUDE_SKILL_DIR}/ticket.py" log
 `ticket.py` never talks to a broker. It renders tickets, checks that a reply
 is a real yes for that order, builds the flatten ticket, and keeps the log in
 `trader/state/broker.json`. `--now "2026-10-19 10:15"` pins the clock (New York time).
+A pinned clock (`--now` or `--today`) is a rehearsal: a yes recorded on it is
+marked `simulated` and is not for a real order. On the real clock, a risk check
+that ran on a pinned clock, or whose clock is more than 5 minutes from when it
+really ran, is NOT READY.
 
 ## What it reads and writes
 
 | file | what |
 | --- | --- |
 | `trader/orders.json` | the proposed orders (trader-budget writes it; `flatten` replaces it) |
-| `trader/state/risk.json` | trader-risk's verdicts; only a PASS from today is READY |
+| `trader/state/risk.json` | trader-risk's verdicts; only a PASS from today, on the real clock, is READY |
 | `trader/state/broker.json` | every yes, no, placed, failed and filled, with each entry's max loss |
 | `trader/portfolio.json` | cash and shares, updated by `fill` and by `result --filled-qty` |
 | `trader/plan.json` | the flat-by time for `flatten` |

@@ -807,6 +807,7 @@ def main(argv=None):
             if d:
                 os.makedirs(d, exist_ok=True)
             rec = dict(res)
+            rec["simulated"] = bool(a.now or a.today)
             rec["checked_at"] = datetime.datetime.now(datetime.timezone.utc).replace(
                 microsecond=0, tzinfo=None).strftime("%Y-%m-%dT%H:%M:%SZ")
             rec["orders_file"] = a.orders
@@ -818,7 +819,12 @@ def main(argv=None):
     except RiskError as e:
         print("check.py: %s" % e, file=sys.stderr)
         return 1
+    if a.now or a.today:
+        res["simulated"] = True
     print(json.dumps(res, indent=2) if a.json else report(res))
+    if (a.now or a.today) and not a.json:
+        print("Pinned clock (--now/--today): %s. trader-broker does not treat these verdicts as READY on "
+              "the real clock." % ("not recorded" if a.no_write else "recorded as simulated in " + a.out))
     return 1 if res["block"] else 0
 
 
