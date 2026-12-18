@@ -163,8 +163,11 @@ class PaperLoop(unittest.TestCase):
 
     def test_partial_fill_is_reconciled_but_never_canceled_by_kill(self):
         self.tick()
+        _, order = self.broker.submissions[0]
         row = next(iter(self.broker.orders.values()))
         row.update(status="partially_filled", filled_qty="2")
+        row["legs"] = [{"id": "stop", "symbol": "TSLA", "side": "sell", "type": "stop", "status": "held",
+                        "stop_price": order["stop_loss_stop_price"], "qty": "2", "filled_qty": "0"}]
         self.broker.holdings = [{"symbol": "TSLA", "qty": "2", "current_price": "365"}]
         self.kill.touch()
         self.tick("AAPL")
@@ -172,6 +175,23 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(len(self.broker.submissions), 1)
         self.assertEqual(next(iter(self.runner.orders.values()))["remaining"], "2")
         self.assertIn("position lacks an active matching stop", self.events[-1]["reason"])
+
+    def test_reconciles_held_stop_after_full_fill_and_restart(self):
+        self.tick()
+        client_id, order = self.broker.submissions[0]
+        row = self.broker.orders[client_id]
+        leg = {"side": "sell", "symbol": "TSLA", "qty": order["qty"], "filled_qty": "0"}
+        row.update(status="filled", filled_qty=order["qty"],
+                   legs=[dict(leg, type="stop", id="stop", status="held", stop_price=order["stop_loss_stop_price"]),
+                         dict(leg, type="limit", id="target", status="new", limit_price=order["take_profit_limit_price"])])
+        self.broker.holdings = [{"symbol": "TSLA", "qty": order["qty"], "current_price": "365",
+                                 "cost_basis": "2913.44"}]
+        self.broker.extra_orders = [row["legs"][1]]
+        self.runner = self.make_runner()
+        self.tick()
+        self.assertEqual([e["reason"] for e in self.events if e["event"] == "halt"], [])
+        self.assertEqual(self.runner.orders[client_id]["remaining"], order["qty"])
+        self.assertEqual(len(self.broker.submissions), 1)
 
     def test_filled_entry_keeps_protective_bracket_on_kill(self):
         self.tick()
