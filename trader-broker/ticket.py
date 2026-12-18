@@ -11,7 +11,8 @@ work around the one moment that matters, your yes:
             exact order today (matched by fingerprint) and nobody has decided
             on it yet.
   approve   records your explicit yes for ONE order, with your reply word for
-            word. It refuses "yes to all", "sure", "ok", a yes that names a
+            word. It refuses "yes to all", "sure", "ok", a yes with any word
+            beyond plain words about this order, a yes that names a
             different stock or amount, and any order that is not READY.
   decline   records a no.
   result    records what happened after the Allow once / Deny card:
@@ -52,7 +53,12 @@ TIF_WORDS = {"day": "good for today", "gtc": "good until canceled", "opg": "at t
 YES_WORDS = ("yes", "y")
 BATCH_WORDS = {"all", "every", "everything", "rest", "remaining", "them", "both", "batch", "each"}
 DOUBT_WORDS = {"no", "not", "dont", "don't", "wait", "cancel", "stop", "but", "maybe", "later",
-               "hold", "unless", "if"}
+               "hold", "unless", "if", "never", "nope", "nah", "abort", "skip", "mind", "nevermind"}
+FILLER_WORDS = {"place", "it", "this", "the", "one", "order", "of", "share", "shares", "please",
+                "max", "loss", "target", "take", "profit"}
+SIDE_WORDS = {"buy", "sell"}
+APOSTROPHES = "\u2018\u2019\u02bc\u02b9\u2032\uff07`\u00b4"
+REPLY_CHARS = re.compile(r"[a-z0-9\s'.,!$:;\-\u2013\u2014]*")
 
 
 class TicketError(Exception):
@@ -269,13 +275,18 @@ def amount_numbers(order):
 
 
 def parse_yes(reply, order, batch_symbols=()):
-    """Is this reply an explicit yes for THIS one order? Returns (ok, why)."""
+    """Is this reply an explicit yes for THIS one order? Returns (ok, why).
+    Only "yes"/"y" followed by plain words about this order (place it, the side, the symbol,
+    its amounts) counts; any other word, and any number that is not this order's, is refused."""
     raw = (reply or "").strip()
+    for ch in APOSTROPHES:
+        raw = raw.replace(ch, "'")
     if not raw:
         return False, "the reply is empty"
     if "?" in raw:
         return False, "the reply is a question, not a yes"
-    words = re.findall(r"[a-z']+", raw.lower())
+    low = raw.lower()
+    words = re.findall(r"[a-z']+", low)
     if not words or words[0] not in YES_WORDS:
         return False, "only a reply that starts with \"yes\" counts (not ok, sure, go, do it)"
     if BATCH_WORDS & set(words):
@@ -288,12 +299,20 @@ def parse_yes(reply, order, batch_symbols=()):
     named = tokens & others
     if named:
         return False, "the reply names %s, but this order is for %s" % (", ".join(sorted(named)), sym)
+    if not REPLY_CHARS.fullmatch(low):
+        return False, "the reply has characters that are not part of a plain yes; ask again"
+    side = str(order.get("side", "")).lower()
+    allowed = FILLER_WORDS | set(re.findall(r"[a-z']+", sym.lower())) | ({side} & SIDE_WORDS)
+    extra = [w for w in words[1:] if w not in allowed]
+    if extra:
+        return False, "the reply says more than yes (%s); ask again" % ", ".join(dict.fromkeys(extra))
     nums = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", raw)]
     if nums:
         want = amount_numbers(order)
-        if not any(abs(n - w) < 0.005 for n in nums for w in want):
+        wrong = [n for n in nums if not any(abs(n - w) < 0.005 for w in want)]
+        if wrong:
             return False, "the reply says %s, but this order is %s" % (
-                ", ".join(_str_num(n) for n in nums), plain(order))
+                ", ".join(_str_num(n) for n in wrong), plain(order))
     return True, "explicit yes for %s" % plain(order)
 
 
