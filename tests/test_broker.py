@@ -66,6 +66,16 @@ class ExplicitYes(unittest.TestCase):
         for r in ("yes 9", "yes 10 TSLA", "yes but stop at 357", "yes, stop 358.32", "yes AAPL", "sure"):
             self.assertFalse(self.yes(r, o, ["TSLA", "AAPL"]), r)
 
+    def test_a_yes_that_takes_it_back_does_not(self):
+        o = tsla()
+        for r in ("Yes \u2014 don\u2019t place it", "Yes \u2014 don\u2019t place it, the price moved",
+                  "yes, never mind", "yes nope", "yes nah", "yes abort", "yes skip it", "yes, scratch that",
+                  "yes, actually no thanks", "yes 8 shares at 500", "yes 8 TSLA at 500", "yes 8 at 359",
+                  "yes don\u02bct", "yes \U0001f44e", "yes sell 8 TSLA"):
+            self.assertFalse(self.yes(r, o, ["TSLA"]), r)
+        for r in ("Yes \u2014 place it", "yes, place the order", "yes buy 8 shares of TSLA", "Yes!"):
+            self.assertTrue(self.yes(r, o, ["TSLA"]), r)
+
 
 class TicketShape(unittest.TestCase):
     def test_tool_input_is_the_alpaca_call(self):
