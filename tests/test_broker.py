@@ -152,9 +152,10 @@ class Flow(unittest.TestCase):
 
     def test_the_full_two_yes_flow(self):
         self.assertEqual(self.run_risk(), 0)
-        code, text, _ = run(self.args("show", "--index", "1"))
+        code, text, _ = run(self.args("show", "--index", "1", "--account-number", "PA3ABCDEFG"))
         self.assertEqual(code, 0)
-        self.assertIn("ORDER 1 of 1, PAPER account, Alpaca", text)
+        self.assertIn("ORDER 1 of 1, PAPER account (verified with the broker), Alpaca", text)
+        self.assertNotIn("NOT VERIFIED", text)
         for part in TSLA_PLAIN.split(" / "):
             self.assertIn("  " + part + "\n", text)
         self.assertIn("READY: trader-risk PASS", text)
@@ -169,9 +170,10 @@ class Flow(unittest.TestCase):
         self.assertIn("Not recorded", text)
         self.assertFalse(os.path.exists(self.state))
 
-        code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes", "--account-mode", "paper"))
         self.assertEqual(code, 0)
         self.assertIn("place_stock_order", text)
+        self.assertNotIn("WARNING", text)
         self.assertEqual(json.loads(text[text.index("{"):text.rindex("}") + 1]), TSLA_CALL)
         code, _, err = run(self.args("approve", "--index", "1", "--reply", "yes"))
         self.assertEqual(code, 1)
@@ -184,6 +186,7 @@ class Flow(unittest.TestCase):
         st = self.state_doc()
         self.assertEqual([r["status"] for r in st["orders"]], ["approved", "placed", "filled"])
         appr, plc = st["orders"][0], st["orders"][1]
+        self.assertEqual((appr["paper"], appr["account_verified"]), (True, True))
         self.assertEqual((appr["reply"], appr["kind"], appr["max_loss"], appr["date"]), ("yes", "entry", 46.88, TODAY))
         self.assertEqual(appr["at"], "2026-10-19T10:15:00-04:00")
         self.assertEqual((plc["broker_order_id"], plc["max_loss"], plc["kind"]), ("abc123", 46.88, "entry"))
@@ -202,6 +205,58 @@ class Flow(unittest.TestCase):
         res = check.check([tsla()], {"budget": 5000}, state=st, now=check.parse_now("2026-10-19 10:30"))
         self.assertIn("already placed today", " ".join(res["results"][0]["reasons"]))
         self.assertEqual((res["today"]["entries_placed"], res["today"]["loss_at_risk"]), (1, 46.88))
+
+    def test_a_live_account_with_paper_in_the_config_is_refused(self):
+        self.run_risk()
+        for acct in (["--account-mode", "live"], ["--account-number", "3ABCDEFGH"]):
+            code, text, _ = run(self.args("show", "--index", "1", *acct))
+            self.assertEqual(code, 1)
+            self.assertIn("LIVE ACCOUNT, REAL MONEY (MISMATCH)", text)
+            self.assertIn("NOT READY: the broker is on a LIVE account", text)
+            self.assertNotIn("PAPER account", text)
+            self.assertNotIn("Reply \"yes\"", text)
+            code, text, _ = run(self.args("show", "--index", "1", "--json", *acct))
+            t = json.loads(text)
+            self.assertEqual((code, t["ready"], t["paper"], t["account_verified"]), (1, False, False, True))
+            code, _, err = run(self.args("approve", "--index", "1", "--reply", "yes", *acct))
+            self.assertEqual(code, 1)
+            self.assertIn("not ready", err)
+            self.assertIn("LIVE account", err)
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_a_paper_account_with_live_in_the_config_is_refused(self):
+        with open(self.cfg) as fh:
+            c = json.load(fh)
+        c["paper"] = False
+        with open(self.cfg, "w") as fh:
+            json.dump(c, fh)
+        self.run_risk()
+        code, _, err = run(self.args("approve", "--index", "1", "--reply", "yes", "--account-mode", "paper"))
+        self.assertEqual(code, 1)
+        self.assertIn("PAPER account", err)
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_conflicting_account_flags_are_an_error(self):
+        self.run_risk()
+        code, _, err = run(self.args("show", "--account-mode", "paper", "--account-number", "3ABCDEFGH"))
+        self.assertEqual(code, 1)
+        self.assertIn("live account", err)
+
+    def test_an_unchecked_account_is_labeled_not_verified(self):
+        self.run_risk()
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertEqual(code, 0)
+        self.assertIn("ORDER 1 of 1, PAPER account (per trader/config.json, NOT VERIFIED with the broker), "
+                      "Alpaca", text)
+        self.assertIn("WARNING: nobody checked which account", text)
+        code, text, _ = run(self.args("show", "--index", "1", "--json"))
+        t = json.loads(text)
+        self.assertEqual((t["account_verified"], t["paper"]), (False, True))
+        self.assertIn("get_account_info", t["account_warning"])
+        code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING", text)
+        self.assertEqual(self.state_doc()["orders"][0]["account_verified"], False)
 
     def test_flatten_by_the_close(self):
         self.run_risk()
