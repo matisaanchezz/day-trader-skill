@@ -60,6 +60,8 @@ If `trader/config.json` does not exist, copy `config.example.json` into
 - The day limits trader-risk enforces: **max_daily_loss_usd** (150), **max_trades_per_day** (3),
   **min_reward_risk** (1.0), **require_stop** (true), **no_entries_before** / **no_entries_after**
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
+- Every limit above must be a number above 0; `"off"` (never 0 or null) switches one off, and
+  trader-risk warns about it on every check.
 - **blocked**: tickers they never want to trade.
 - Keep **paper** true until they have watched it work on a paper account.
 

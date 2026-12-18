@@ -46,6 +46,18 @@ python3 "${CLAUDE_SKILL_DIR}/check.py" --now "2026-10-19 10:15"  # pin the clock
 | `trader/state/broker.json` | what was placed today: duplicates, trades per day, daily loss, day trades |
 | `trader/state/risk.json` | the verdicts it writes, with a fingerprint of each exact order |
 
+## The limits in the config
+
+Every limit (`max_order_usd`, `max_position_pct`, `cash_buffer_pct`,
+`max_loss_per_trade_usd`, `max_daily_loss_usd`, `min_reward_risk`,
+`max_trades_per_day`, `max_orders_per_day`) must be a number above 0 (a
+whole number for the two counts, at most 100 for a percent). `0`, `null`,
+`NaN`, `Infinity`, a negative number or text stops the check with a config
+error instead of quietly switching the limit off. To switch a limit off on
+purpose, write `"off"`: every report then starts with a WARNING naming it.
+`min_order_usd` may be 0, `budget` a number above 0 or null, and `paper`,
+`require_stop`, `allow_*` and `pdt_guard` must be `true` or `false`.
+
 ## Entries and exits
 
 An **entry** opens or adds to a position: a buy, or a sell that would go
@@ -90,7 +102,9 @@ How the numbers work:
 - **The window** is New York time, worked out in the tool (daylight saving
   included), never from the computer's clock zone. Weekends and NYSE holidays
   are closed. On a 1:00 p.m. early close the window ends 3 hours earlier too.
-  Set both `no_entries_*` to null to switch the window off.
+  Set both `no_entries_*` to null to switch the window off. That switches
+  the market-hours, weekend and holiday check off too, and the report warns
+  about it.
 - **pdt_guard** (off by default) counts a day trade as a symbol bought and
   sold on the same day in the log, plus any entry placed today (it is meant
   to be flat by the close). FINRA removed the $25,000 pattern-day-trader
