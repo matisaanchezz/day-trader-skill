@@ -335,7 +335,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     budget = float(budget if budget is not None else (c.get("budget") or 0))
     if budget <= 0:
         raise SizeError("no budget: pass --budget or set \"budget\" in trader/config.json")
-    buf_pct = float(c.get("cash_buffer_pct") or 0)
+    buf_pct = 0.0 if c.get("cash_buffer_pct") == "off" else float(c.get("cash_buffer_pct") or 0)
     if not 0 <= buf_pct < 100:
         raise SizeError("cash_buffer_pct must be between 0 and 100")
 
@@ -611,8 +611,8 @@ def size(rows, cfg, budget=None, prices=None, whole=None, cents=False, top=None)
     budget = float(budget if budget is not None else (cfg.get("budget") or 0))
     if budget <= 0:
         raise SizeError("no budget: pass --budget or set \"budget\" in trader/config.json")
-    buf_pct = float(cfg.get("cash_buffer_pct", 10))
-    cap_pct = float(cfg.get("max_position_pct", 25))
+    buf_pct = 0.0 if cfg.get("cash_buffer_pct") == "off" else float(cfg.get("cash_buffer_pct", 10))
+    cap_pct = 100.0 if cfg.get("max_position_pct") == "off" else float(cfg.get("max_position_pct", 25))
     min_order = float(cfg.get("min_order_usd", 5) or 0)
     if not 0 <= buf_pct < 100:
         raise SizeError("cash_buffer_pct must be between 0 and 100")

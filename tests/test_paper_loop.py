@@ -163,8 +163,11 @@ class PaperLoop(unittest.TestCase):
 
     def test_partial_fill_is_reconciled_but_never_canceled_by_kill(self):
         self.tick()
+        _, order = self.broker.submissions[0]
         row = next(iter(self.broker.orders.values()))
         row.update(status="partially_filled", filled_qty="2")
+        row["legs"] = [{"id": "stop", "symbol": "TSLA", "side": "sell", "type": "stop", "status": "held",
+                        "stop_price": order["stop_loss_stop_price"], "qty": "2", "filled_qty": "0"}]
         self.broker.holdings = [{"symbol": "TSLA", "qty": "2", "current_price": "365"}]
         self.kill.touch()
         self.tick("AAPL")
@@ -172,6 +175,23 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(len(self.broker.submissions), 1)
         self.assertEqual(next(iter(self.runner.orders.values()))["remaining"], "2")
         self.assertIn("position lacks an active matching stop", self.events[-1]["reason"])
+
+    def test_reconciles_held_stop_after_full_fill_and_restart(self):
+        self.tick()
+        client_id, order = self.broker.submissions[0]
+        row = self.broker.orders[client_id]
+        leg = {"side": "sell", "symbol": "TSLA", "qty": order["qty"], "filled_qty": "0"}
+        row.update(status="filled", filled_qty=order["qty"],
+                   legs=[dict(leg, type="stop", id="stop", status="held", stop_price=order["stop_loss_stop_price"]),
+                         dict(leg, type="limit", id="target", status="new", limit_price=order["take_profit_limit_price"])])
+        self.broker.holdings = [{"symbol": "TSLA", "qty": order["qty"], "current_price": "365",
+                                 "cost_basis": "2913.44"}]
+        self.broker.extra_orders = [row["legs"][1]]
+        self.runner = self.make_runner()
+        self.tick()
+        self.assertEqual([e["reason"] for e in self.events if e["event"] == "halt"], [])
+        self.assertEqual(self.runner.orders[client_id]["remaining"], order["qty"])
+        self.assertEqual(len(self.broker.submissions), 1)
 
     def test_filled_entry_keeps_protective_bracket_on_kill(self):
         self.tick()
@@ -221,7 +241,7 @@ class PaperLoop(unittest.TestCase):
         self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
 
     def test_configured_budget_covers_pending_and_filled_buys_together(self):
-        self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": 0})
+        self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": "off"})
         self.tick()
         self.tick("AAPL")
         first_id, first = self.broker.submissions[0]
@@ -270,6 +290,10 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(loop.config({"budget": 5000, "risk_per_trade_pct": 0.75})["max_loss_per_trade_usd"], 37.50)
         self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 10)
         self.assertEqual(loop.config({"max_loss_per_trade_usd": 125})["max_loss_per_trade_usd"], 100)
+        for key in ("max_order_usd", "max_position_pct", "cash_buffer_pct", "min_reward_risk", "max_orders_per_day"):
+            for bad in (0, None, float("nan")):
+                with self.assertRaises(loop.LoopError, msg="%s=%r" % (key, bad)):
+                    loop.config({key: bad})
 
     def test_eod_uses_early_close_cancels_then_flattens_and_waits_until_next_open(self):
         self.broker.close = CLOSE - dt.timedelta(hours=3)

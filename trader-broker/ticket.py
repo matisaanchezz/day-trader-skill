@@ -8,8 +8,11 @@ work around the one moment that matters, your yes:
             exact JSON Claude will send to Alpaca's place_stock_order tool.
             A bracket order shows its stop-loss, take-profit and the max loss
             at the stop. An order is READY only if trader-risk passed THIS
-            exact order today (matched by fingerprint) and nobody has decided
-            on it yet.
+            exact order today (matched by fingerprint), nobody has decided
+            on it yet, and the broker's account mode (--account-mode or
+            --account-number, read from get_account_info) is not the opposite
+            of "paper" in trader/config.json. Without it, the account line
+            says NOT VERIFIED.
   approve   records your explicit yes for ONE order, with your reply word for
             word. It refuses "yes to all", "sure", "ok", a yes with any word
             beyond plain words about this order, a yes that names a
@@ -19,12 +22,13 @@ work around the one moment that matters, your yes:
             placed (with the broker's order id), denied, or failed.
   fill      records a fill in trader/portfolio.json (cash and shares).
   flatten   builds a sell ticket that closes a symbol's open position by
-            flat_by. It still goes through trader-risk and your yes.
+            flat_by, for the --qty get_open_position shows at the broker.
+            It still goes through trader-risk and your yes.
   log       prints today's decisions.
 
-    python3 ticket.py show                    # every order, READY or not
-    python3 ticket.py show --index 1 --json   # one ticket as JSON
-    python3 ticket.py approve --index 1 --reply "yes"
+    python3 ticket.py show --account-number PA3XXXXXXX   # every order, READY or not
+    python3 ticket.py show --index 1 --json --account-mode paper
+    python3 ticket.py approve --index 1 --reply "yes" --account-mode paper
     python3 ticket.py result --index 1 --status placed --broker-id 61e6...
     python3 ticket.py fill --symbol TSLA --side buy --qty 8 --price 364.20
     python3 ticket.py flatten --symbol TSLA --qty 8
@@ -64,6 +68,50 @@ REPLY_CHARS = re.compile(r"[a-z0-9\s'.,!$:;\-\u2013\u2014]*")
 
 class TicketError(Exception):
     pass
+
+
+# ---------------------------------------------------------------- which account the broker is on
+
+PAPER_ACCOUNT_PREFIXES = {"alpaca": ("PA",), "ibkr": ("DU", "DF")}
+
+
+def configured_mode(cfg):
+    return "paper" if cfg.get("paper", True) else "live"
+
+
+def account_mode(cfg, mode=None, number=None):
+    """The broker's real account mode: "paper", "live", or None when nobody checked.
+    --account-number is read from get_account_info: Alpaca paper accounts start with PA,
+    IBKR paper accounts with DU (or DF)."""
+    mode = (mode or "").strip().lower() or None
+    if mode is not None and mode not in ("paper", "live"):
+        raise TicketError("--account-mode wants paper or live")
+    number = (number or "").strip().upper()
+    if number:
+        broker = str(cfg.get("broker", "alpaca")).lower()
+        prefixes = PAPER_ACCOUNT_PREFIXES.get(broker, PAPER_ACCOUNT_PREFIXES["alpaca"])
+        from_number = "paper" if number.startswith(prefixes) else "live"
+        if mode is not None and mode != from_number:
+            raise TicketError("--account-mode says %s but account %s is a %s account" % (mode, number, from_number))
+        mode = from_number
+    return mode
+
+
+def account_check(cfg, mode):
+    """(ok, line, warning): the ticket's account line and whether it may be READY."""
+    want = configured_mode(cfg)
+    if mode is None:
+        line = "%s (per trader/config.json, NOT VERIFIED with the broker)" % (
+            "PAPER account" if want == "paper" else "LIVE ACCOUNT, REAL MONEY")
+        warn = ("WARNING: nobody checked which account the broker connector uses. Call get_account_info "
+                "and pass --account-number (or --account-mode paper|live) before you say yes.")
+        return True, line, warn
+    line = "PAPER account" if mode == "paper" else "LIVE ACCOUNT, REAL MONEY"
+    if mode != want:
+        return False, line + " (MISMATCH)", (
+            "the broker is on a %s account but trader/config.json says \"paper\": %s. Fix the "
+            "connector or the config yourself before any order" % (mode.upper(), "true" if want == "paper" else "false"))
+    return True, line + " (verified with the broker)", None
 
 
 # ---------------------------------------------------------------- time (New York, no tz files)
@@ -388,12 +436,20 @@ def kind_of(order, rv):
 
 # ---------------------------------------------------------------- rendering
 
-def render(order, idx, total, cfg, risk, state, today):
+def ready_with_account(order, risk, state, today, cfg, mode):
     ready, label, rv = status_of(order, risk, state, today)
+    acct_ok, acct, warn = account_check(cfg, mode)
+    if ready and not acct_ok:
+        ready, label = False, "NOT READY: " + warn
+    return ready, label, rv, acct, (warn if acct_ok else None)
+
+
+def render(order, idx, total, cfg, risk, state, today, mode=None):
+    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode)
     broker = str(cfg.get("broker", "alpaca")).lower()
-    paper = cfg.get("paper", True)
-    acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
     lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, "Interactive Brokers" if broker == "ibkr" else "Alpaca")]
+    if warn:
+        lines.append("  " + warn)
     for part in plain_parts(order, rv):
         lines.append("  " + part)
     if order.get("why"):
@@ -418,11 +474,12 @@ def render(order, idx, total, cfg, risk, state, today):
     return "\n".join(lines), ready
 
 
-def ticket_json(order, idx, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
+def ticket_json(order, idx, cfg, risk, state, today, mode=None):
+    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode)
     loss, stop = max_loss(order, rv)
     return {"index": idx, "ready": ready, "status": label, "plain": plain(order, rv),
-            "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
+            "fingerprint": fingerprint(order), "paper": (mode or configured_mode(cfg)) == "paper",
+            "account": acct, "account_verified": mode is not None, "account_warning": warn,
             "broker": cfg.get("broker", "alpaca"), "tool": "place_stock_order",
             "tool_input": tool_input(order), "why": order.get("why", ""),
             "bracket": is_bracket(order), "max_loss": loss, "stop": stop}
@@ -520,14 +577,15 @@ def _pick(orders, index):
 
 def cmd_show(a):
     orders, cfg, risk, state, today, now = _load(a)
+    mode = account_mode(cfg, a.account_mode, a.account_number)
     picks = [(a.index, _pick(orders, a.index))] if a.index else list(enumerate(orders, 1))
     if a.json:
-        out = [ticket_json(o, i, cfg, risk, state, today) for i, o in picks]
+        out = [ticket_json(o, i, cfg, risk, state, today, mode) for i, o in picks]
         print(json.dumps(out[0] if a.index else out, indent=2))
         return 0 if any(t["ready"] for t in out) else 1
     blocks, any_ready = [], False
     for i, o in picks:
-        text, ready = render(o, i, len(orders), cfg, risk, state, today)
+        text, ready = render(o, i, len(orders), cfg, risk, state, today, mode)
         blocks.append(text)
         any_ready = any_ready or ready
     print("\n\n".join(blocks))
@@ -538,8 +596,9 @@ def cmd_show(a):
 
 def cmd_approve(a):
     orders, cfg, risk, state, today, now = _load(a)
+    mode = account_mode(cfg, a.account_mode, a.account_number)
     order = _pick(orders, a.index)
-    ready, label, rv = status_of(order, risk, state, today)
+    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode)
     if not ready:
         raise TicketError("order %d is not ready: %s" % (a.index, label))
     ok, why = parse_yes(a.reply, order, [o.get("symbol", "") for o in orders], rv)
@@ -551,10 +610,13 @@ def cmd_approve(a):
            "symbol": str(order.get("symbol", "")).upper(), "side": order.get("side"),
            "qty": order.get("qty"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
            "plain": plain(order, rv), "status": "approved", "reply": a.reply,
-           "paper": bool(cfg.get("paper", True)), "broker": cfg.get("broker", "alpaca")}
+           "paper": (mode or configured_mode(cfg)) == "paper", "account_verified": mode is not None,
+           "broker": cfg.get("broker", "alpaca")}
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
     print("Recorded your yes for order %d: %s." % (a.index, plain(order, rv)))
+    if warn:
+        print(warn)
     if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
         print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
     else:
@@ -626,37 +688,31 @@ def cmd_flatten(a):
     cfg = read_json(a.config, "config", required=False) or {}
     sym = a.symbol.strip().upper()
     now, today = _clock(a)
-    source = "the broker, get_open_position"
-    if a.qty is not None:
-        qty = _f(a.qty)
-        if qty is None or qty <= 0:
-            raise TicketError("--qty wants the number of shares you hold, like --qty 8")
-    else:
-        pf = read_json(a.portfolio, "portfolio", required=False) or {}
-        qty = sum(_f(p.get("shares", p.get("qty"))) or 0 for p in pf.get("positions", [])
-                  if str(p.get("ticker") or p.get("symbol") or "").upper() == sym)
-        source = a.portfolio
-        if qty <= 1e-9:
-            raise TicketError("nothing to flatten: no %s shares in %s. Check the broker (get_open_position "
-                              "%s) and pass --qty if you do hold some" % (sym, a.portfolio, sym))
+    if a.qty is None:
+        raise TicketError("flatten needs --qty: the shares get_open_position %s shows at the broker. "
+                          "trader/portfolio.json is not enough: a bracket stop or target that filled without "
+                          "a ticket.py fill leaves it showing shares you no longer hold" % sym)
+    qty = _f(a.qty)
+    if qty is None or qty <= 0:
+        raise TicketError("--qty wants the number of shares the broker holds, like --qty 8; if "
+                          "get_open_position %s finds none, there is nothing to flatten" % sym)
     plan = read_json(a.plan, "plan", required=False) or {}
     flat_by = (plan.get("flat_by") if str(plan.get("symbol", "")).upper() == sym else None) \
         or cfg.get("flat_by") or "15:55"
     order = {"symbol": sym, "side": "sell", "qty": _str_num(qty), "type": "market", "time_in_force": "day",
-             "why": "flat by %s New York: closes the %s day trade before the close (qty from %s)"
-             % (flat_by, sym, source)}
+             "broker_qty": _str_num(qty),
+             "why": "flat by %s New York: closes the %s day trade before the close (qty from the broker, "
+                    "get_open_position)" % (flat_by, sym)}
     old = read_json(a.orders, "orders", required=False)
     replaced = len(old.get("orders", [])) if isinstance(old, dict) else 0
     doc = {"created_by": "trader-broker", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "proposed",
-           "paper": bool(cfg.get("paper", True)),
+           "paper": bool(cfg.get("paper", True)), "account_verified": False,
            "note": "Flatten ticket. Nothing is placed until trader-risk passes it and you say yes in the chat.",
            "source": "ticket.py flatten %s on %s" % (sym, today), "orders": [order]}
     write_json(a.orders, doc)
     print("Flatten %s: %s (flat by %s New York)." % (sym, plain(order), flat_by))
     print("Wrote it to %s%s." % (a.orders, (" (it replaced %d earlier proposal%s)"
                                              % (replaced, "" if replaced == 1 else "s")) if replaced else ""))
-    if a.qty is None:
-        print("The qty comes from %s. Check it against get_open_position %s before you say yes." % (source, sym))
     print("Next:")
     print("  1. trader-risk: check.py. A sell that only closes what you hold is never blocked by the daily")
     print("     limits or the entry window.")
@@ -700,12 +756,20 @@ def main(argv=None):
         p.add_argument("--state", default="trader/state/broker.json")
         clock(p)
 
+    def account(p):
+        p.add_argument("--account-mode", choices=["paper", "live"],
+                       help="the broker's account mode, from get_account_info")
+        p.add_argument("--account-number",
+                       help="the account number from get_account_info (Alpaca paper starts with PA)")
+
     p = sub.add_parser("show", help="render the tickets")
     common(p)
+    account(p)
     p.add_argument("--index", type=int)
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("approve", help="record the user's explicit yes for one order")
     common(p)
+    account(p)
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--reply", required=True, help="the user's reply, word for word")
     p = sub.add_parser("decline", help="record a no")
@@ -733,9 +797,8 @@ def main(argv=None):
     p.add_argument("--state", default="trader/state/broker.json")
     p = sub.add_parser("flatten", help="a sell ticket that closes a symbol's position by flat_by")
     p.add_argument("--symbol", required=True)
-    p.add_argument("--qty", help="shares you hold, from get_open_position (default: trader/portfolio.json)")
+    p.add_argument("--qty", help="shares the broker holds, from get_open_position (required)")
     p.add_argument("--orders", default="trader/orders.json", help="where the ticket is written")
-    p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--plan", default="trader/plan.json")
     p.add_argument("--config", default="trader/config.json")
     clock(p)

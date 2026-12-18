@@ -8,15 +8,22 @@ Each order gets PASS or BLOCK with the reasons. Orders are checked in file
 order as if each PASS had filled, so buys that are fine one by one but break
 a limit together are caught.
 
+The broker's positions (trader/state/positions.json, from get_all_positions,
+with its "as_of" time) say what you really hold; portfolio.json is kept by
+hand and misses a bracket stop or target that filled without a ticket.py fill.
+
     python3 check.py                                 # the trader/ files, writes trader/state/risk.json
     python3 check.py --now "2026-10-19 10:15"        # pin the clock (New York time)
     python3 check.py --orders trader/orders.json --json
     python3 check.py --no-write                      # check without recording the verdicts
 
 Entries and exits. An ENTRY opens or adds to a position (a buy, or a sell
-that would go short). An EXIT only reduces what you hold. Getting out must
-always be possible: an exit is checked for format, asset and short sales
-only; every other rule turns into a warning for it.
+that would go short). An EXIT only reduces what you hold, in portfolio.json
+AND at the broker: a fresh trader/state/positions.json, or the order's
+"broker_qty" (ticket.py flatten --qty, from get_open_position). Getting out
+must always be possible: an exit is checked for format, asset and short sales
+only; every other rule turns into a warning for it. A sell of shares the
+broker does not confirm is not an exit: it is blocked as a possible short.
 
 What blocks an order (every order):
 
@@ -26,7 +33,8 @@ What blocks an order (every order):
                 that is not whole shares, not day / gtc, or misses a leg
   asset         options (OCC symbols) unless "allow_options": true; crypto
                 and anything that is not a stock or ETF
-  short         selling more than you hold, unless "allow_short": true
+  short         selling more than you hold, or shares the broker does not
+                confirm, unless "allow_short": true
 
 What blocks an entry (on top):
 
@@ -54,7 +62,11 @@ What blocks an entry (on top):
   pdt           only with "pdt_guard": true: 3 day trades already in the last
                 5 business days (a 4th would trip the old pattern-day-trader rule)
 
-Exit code 0 when every order passes, 1 when any order is blocked.
+Every limit in the config must be a finite number above 0 (whole for the
+counts); 0, null, NaN or Infinity is a config error, never "no limit". Write
+"off" to switch a limit off on purpose: the report warns about it.
+
+Exit code 0 when every order passes, 1 when any order is blocked or the config is invalid.
 The verdicts go to trader/state/risk.json with a fingerprint of each order,
 so trader-broker only shows an order as ready if THIS exact order passed today.
 """
@@ -63,6 +75,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -88,6 +101,12 @@ TICKER = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 CENT = 0.005
 FRESH_MINUTES = 15
+OFF = "off"
+# every limit: a finite number above 0, or "off" to switch that check off on purpose
+LIMITS = {"max_order_usd": "usd", "max_loss_per_trade_usd": "usd", "max_daily_loss_usd": "usd",
+          "max_position_pct": "pct", "cash_buffer_pct": "buffer", "min_reward_risk": "ratio",
+          "max_trades_per_day": "count", "max_orders_per_day": "count"}
+SWITCHES = ("require_stop", "paper", "allow_options", "allow_margin", "allow_short", "pdt_guard")
 REF_WORDS = {"plan": "the plan's entry", "price": "the latest price", "limit": "the limit price",
              "stop price": "the stop price", "stale price": "an old price"}
 
@@ -211,7 +230,8 @@ def _shift(t, hours):
 
 
 def window_check(now_et, c):
-    """Reasons an entry cannot be placed now (New York time). Empty when the window is off."""
+    """Reasons an entry cannot be placed now (New York time). Empty when the window is off
+    (both bounds null): then the market-hours check is off too, and check() warns about it."""
     before = hhmm(c.get("no_entries_before"), "no_entries_before")
     after = hhmm(c.get("no_entries_after"), "no_entries_after")
     if before is None and after is None:
@@ -261,9 +281,12 @@ def read_json(path, what, required=True):
         if required:
             raise RiskError("no %s at %s" % (what, path))
         return None
+    def no_constant(name):
+        raise RiskError("%s is not valid JSON: %s is not a number, write a finite number" % (path, name))
+
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            return json.load(fh, parse_constant=no_constant)
     except json.JSONDecodeError as e:
         raise RiskError("%s is not valid JSON: %s" % (path, e))
 
@@ -280,6 +303,48 @@ def _f(x):
         return float(x)
     except (TypeError, ValueError):
         return None
+
+
+def _finite(v):
+    return type(v) in (int, float) and math.isfinite(v)
+
+
+def limit(c, key):
+    """A limit from a validated config: its number, or None when it is "off"."""
+    v = c.get(key)
+    return None if v == OFF else float(v)
+
+
+def validate_config(c):
+    """Refuse a config whose limits would silently switch a check off: 0, null, NaN,
+    Infinity, a negative number or text. "off" is the one way to switch a limit off."""
+    for key, kind in LIMITS.items():
+        v = c.get(key)
+        if v == OFF:
+            continue
+        ok = _finite(v) and v > 0
+        if kind == "count":
+            ok = ok and v == int(v)
+        elif kind == "pct":
+            ok = ok and v <= 100
+        elif kind == "buffer":
+            ok = ok and v < 100
+        if not ok:
+            want = {"usd": "a dollar amount above 0", "pct": "a percent above 0 and at most 100",
+                    "buffer": "a percent above 0 and under 100", "ratio": "a number above 0",
+                    "count": "a whole number above 0"}[kind]
+            raise RiskError("config: %s must be %s, or \"off\" to switch that limit off; got %s"
+                            % (key, want, json.dumps(v)))
+    v = c.get("min_order_usd")
+    if not (_finite(v) and v >= 0):
+        raise RiskError("config: min_order_usd must be a dollar amount of 0 or more; got %s" % json.dumps(v))
+    v = c.get("budget")
+    if v is not None and not (_finite(v) and v > 0):
+        raise RiskError("config: budget must be a dollar amount above 0 or null; got %s" % json.dumps(v))
+    for key in SWITCHES:
+        if type(c.get(key)) is not bool:
+            raise RiskError("config: %s must be true or false; got %s" % (key, json.dumps(c.get(key))))
+    return [key for key in LIMITS if c.get(key) == OFF]
 
 
 def money(x):
@@ -371,18 +436,21 @@ def day_trades(state, today):
 # ---------------------------------------------------------------- the check
 
 def cash_buffer(cfg, gross_cash, values):
-    return (gross_cash + sum(values.values())) * float(cfg.get("cash_buffer_pct") or 0) / 100.0
+    return (gross_cash + sum(values.values())) * (limit(cfg, "cash_buffer_pct") or 0) / 100.0
 
 
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
-          cash_buffer_base=None):
+          cash_buffer_base=None, broker_positions=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
     now          naive UTC (default: the real clock); its New York date is "today"
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh
-    cash_buffer_base  gross cash for buffer sizing if portfolio cash is already reduced by reservations"""
+    cash_buffer_base  gross cash for buffer sizing if portfolio cash is already reduced by reservations
+    broker_positions  {SYM: signed qty} the broker holds now (a missing symbol = 0); None = unknown,
+                      then only an order's own "broker_qty" confirms a sell as an exit"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    off = validate_config(c)
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
     now_et = to_eastern(now_utc)
@@ -404,12 +472,18 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
     win_reasons, win_warns = window_check(now_et, c)
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
+    broker = {str(k).upper(): float(v) for k, v in (broker_positions or {}).items() if _f(v) is not None}
     seen = set()
     results = []
     batch_entries, batch_loss = 0, 0.0
     if not c.get("paper", True):
         top_warn.append("LIVE account (\"paper\": false): these orders use real money")
     top_warn.extend(win_warns)
+    for key in off:
+        top_warn.append("%s is \"off\" in your config: that limit is not checked" % key)
+    if c.get("no_entries_before") in (None, "", False) and c.get("no_entries_after") in (None, "", False):
+        top_warn.append("the entry window is off (no_entries_before and no_entries_after are null): "
+                        "entries are not checked against market hours, weekends or holidays")
 
     def fresh(sym):
         if sym not in prices:
@@ -518,17 +592,23 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if ref:
                 value = q * ref
 
-        # entry or exit
+        # entry or exit: an exit only reduces what portfolio.json AND the broker hold
         held = acct["shares"].get(sym, 0.0)
         held_value = acct["values"].get(sym, 0.0)
-        exiting = False
-        if side == "sell" and held > 1e-9:
-            if q is not None:
-                exiting = q <= held + 1e-9
-            elif value is not None:
-                exiting = value <= held_value + CENT
-        elif side == "buy" and held < -1e-9 and q is not None:
-            exiting = q <= -held + 1e-9
+        if broker_positions is None and sym not in broker and _f(o.get("broker_qty")) is not None:
+            broker[sym] = _f(o.get("broker_qty"))
+        at_broker = broker.get(sym, 0.0 if broker_positions is not None else None)
+
+        def reduces(n, n_value):
+            if side == "sell" and n > 1e-9:
+                if q is not None:
+                    return q <= n + 1e-9
+                return value is not None and value <= n_value + CENT
+            return side == "buy" and n < -1e-9 and q is not None and q <= -n + 1e-9
+
+        local_exit = reduces(held, held_value)
+        exiting = local_exit and at_broker is not None and reduces(at_broker, held_value * at_broker / held)
+        unconfirmed = local_exit and not exiting
         kind = "exit" if exiting else "entry"
         if kind == "entry" and value is None and q:
             later.append("price: no price for %s to size a %s-share order; add it to "
@@ -541,9 +621,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if value < float(c.get("min_order_usd") or 0) - CENT:
                 later.append("size: %s is under your %s minimum order"
                              % (money(value), money(c["min_order_usd"])))
-            if c.get("max_order_usd") and value > float(c["max_order_usd"]) + CENT:
-                later.append("size: %s is over your %s max order"
-                             % (money(value), money(c["max_order_usd"])))
+            cap_o = limit(c, "max_order_usd")
+            if cap_o is not None and value > cap_o + CENT:
+                later.append("size: %s is over your %s max order" % (money(value), money(cap_o)))
 
         # account effects, simulated in order
         cash = acct["cash"]
@@ -554,12 +634,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if after_cash < -CENT and not c.get("allow_margin"):
                 later.append("cash: needs %s but only %s cash; that would be margin (borrowed money)"
                              % (money(value), money(cash)))
-            elif after_cash < buffer_usd - CENT:
+            elif limit(c, "cash_buffer_pct") is not None and after_cash < buffer_usd - CENT:
                 later.append("cash: leaves %s cash, under your %s%% buffer of %s"
                              % (money(max(after_cash, 0)), _pct(c["cash_buffer_pct"]), money(buffer_usd)))
             pos_after = held_value + value
-            limit = total * float(c.get("max_position_pct") or 100) / 100.0
-            if total > 0 and pos_after > limit + CENT:
+            cap_pct = limit(c, "max_position_pct")
+            if cap_pct is not None and total > 0 and pos_after > total * cap_pct / 100.0 + CENT:
                 later.append("position: %s would be %s, %.1f%% of the %s account, over your %s%% cap"
                              % (sym, money(pos_after), 100.0 * pos_after / total, money(total),
                                 _pct(c["max_position_pct"])))
@@ -573,6 +653,15 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             if over and not c.get("allow_short"):
                 reasons.append("short: selling more %s than you hold (%s shares); short selling is off. "
                                "If you bought it, record the fill first (ticket.py fill)" % (sym, _num(held)))
+            elif unconfirmed and at_broker is None and not c.get("allow_short"):
+                reasons.append("short: the %s %s shares in portfolio.json are not confirmed at the broker; "
+                               "short selling is off. Check get_open_position %s and pass that qty "
+                               "(ticket.py flatten --qty), or the broker's positions (--positions)"
+                               % (_num(held), sym, sym))
+            elif unconfirmed and not c.get("allow_short"):
+                reasons.append("short: the broker holds %s %s shares, portfolio.json says %s; short selling "
+                               "is off. Record what filled at the broker (ticket.py fill) and check again"
+                               % (_num(at_broker), sym, _num(held)))
 
         # day-trade checks: stop, loss, reward:risk, daily loss, trades, window, pdt
         max_loss = risk_ps = rr = stop = target = None
@@ -602,32 +691,33 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     risk_ps = risk_c / 100.0
                     shares = q if q is not None else ((value or 0) / ref)
                     max_loss = round(shares * risk_ps, 2)
-                    cap = _f(c.get("max_loss_per_trade_usd"))
-                    if cap and max_loss > cap + CENT:
+                    cap = limit(c, "max_loss_per_trade_usd")
+                    if cap is not None and max_loss > cap + CENT:
                         later.append("loss: %s shares x %s risk a share = %s at the stop, over your %s max loss "
                                      "per trade" % (_num(shares), _p(risk_ps), money(max_loss), money(cap)))
-                    min_rr = _f(c.get("min_reward_risk"))
+                    min_rr = limit(c, "min_reward_risk")
                     if target:
                         if (long and target <= ref + CENT) or (not long and target >= ref - CENT):
                             later.append("target: the target %s must be %s the entry %s"
                                          % (_p(target), "above" if long else "below", _p(ref)))
                         else:
                             rr = round(int(round(abs(target - ref) * 100)) / float(risk_c), 2)
-                            if min_rr and rr < min_rr - 1e-9:
+                            if min_rr is not None and rr < min_rr - 1e-9:
                                 later.append("reward:risk: %.2f (target %s, entry %s, stop %s) is under your "
                                              "minimum %s" % (rr, _p(target), _p(ref), _p(stop), _num(min_rr)))
-                    elif min_rr:
+                    elif min_rr is not None:
                         later.append("reward:risk: no target to measure it against (min_reward_risk %s)"
                                      % _num(min_rr))
-            daily = _f(c.get("max_daily_loss_usd"))
-            if daily and max_loss is not None:
+            daily = limit(c, "max_daily_loss_usd")
+            if daily is not None and max_loss is not None:
                 used = loss_today + batch_loss
                 if used + max_loss > daily + CENT:
                     later.append("daily loss: %s already at risk today plus %s for this one = %s, over your %s "
                                  "daily loss limit" % (money(used), money(max_loss), money(used + max_loss),
                                                        money(daily)))
-            cap_t = int(c.get("max_trades_per_day") or 0)
-            if cap_t and len(entries_today) + batch_entries >= cap_t:
+            cap_t = limit(c, "max_trades_per_day")
+            cap_t = None if cap_t is None else int(cap_t)
+            if cap_t is not None and len(entries_today) + batch_entries >= cap_t:
                 later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
                              "is %d a day" % (len(entries_today), batch_entries, cap_t))
             later.extend(win_reasons)
@@ -640,14 +730,15 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                             % (_p(ref), REF_WORDS.get(ref_from, ref_from), _p(stop),
                                _p(target) if target else "none", _p(risk_ps)))
                 info.append("max loss %s%s, reward:risk %s%s"
-                            % (money(max_loss), (" (limit %s)" % money(c["max_loss_per_trade_usd"]))
-                               if _f(c.get("max_loss_per_trade_usd")) else "",
+                            % (money(max_loss), (" (limit %s)" % money(limit(c, "max_loss_per_trade_usd")))
+                               if limit(c, "max_loss_per_trade_usd") is not None else " (no limit: off)",
                                ("%.2f" % rr) if rr is not None else "n/a",
-                               (" (min %s)" % _num(c["min_reward_risk"])) if _f(c.get("min_reward_risk")) else ""))
-            if daily or cap_t:
+                               (" (min %s)" % _num(limit(c, "min_reward_risk")))
+                               if limit(c, "min_reward_risk") is not None else ""))
+            if daily is not None or cap_t is not None:
                 info.append("today before this: %d of %s trades, %s of %s daily loss"
-                            % (len(entries_today) + batch_entries, cap_t or "unlimited",
-                               money(loss_today + batch_loss), money(daily) if daily else "no limit on"))
+                            % (len(entries_today) + batch_entries, "unlimited (off)" if cap_t is None else cap_t,
+                               money(loss_today + batch_loss), "no limit (off) on" if daily is None else money(daily)))
 
         # duplicates and the daily order limit
         key = (sym, side)
@@ -656,8 +747,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if key in placed_keys:
             later.append("duplicate: a %s %s was already placed today" % (side, sym))
         passed_so_far = sum(1 for r in results if r["verdict"] == "PASS")
-        cap_n = int(c.get("max_orders_per_day") or 0)
-        if cap_n and count_today + passed_so_far >= cap_n:
+        cap_n = limit(c, "max_orders_per_day")
+        cap_n = None if cap_n is None else int(cap_n)
+        if cap_n is not None and count_today + passed_so_far >= cap_n:
             later.append("daily limit: %d placed today plus %d passed earlier in this batch, "
                          "your limit is %d a day" % (count_today, passed_so_far, cap_n))
         seen.add(key)
@@ -688,13 +780,19 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     acct["shares"][sym] = held - q
                 elif ref and value is not None:
                     acct["shares"][sym] = held - value / ref
+            n = q if q is not None else (value / ref if ref and value is not None else None)
+            if at_broker is not None and n is not None:
+                if side == "sell":
+                    broker[sym] = at_broker - n
+                elif at_broker < 0:              # a buy that has not filled confirms no shares
+                    broker[sym] = min(at_broker + n, 0.0)
         results.append({
             "index": i, "symbol": sym, "side": side, "kind": kind,
             "amount": money(_f(notional) or 0) if notional is not None else ("%s shares" % qty),
             "value_usd": round(value, 2) if value is not None else None,
             "entry_ref": round(ref, 2) if ref else None, "entry_ref_from": ref_from,
             "stop": stop, "target": target, "risk_per_share": risk_ps, "max_loss": max_loss,
-            "reward_risk": rr, "fingerprint": fingerprint(o), "verdict": verdict,
+            "reward_risk": rr, "held_at_broker": at_broker, "fingerprint": fingerprint(o), "verdict": verdict,
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
@@ -772,6 +870,30 @@ def load_prices(pdoc):
     return out, times
 
 
+def load_positions(pdoc, now):
+    """positions.json ({"as_of": time, "positions": get_all_positions rows}) -> ({SYM: signed qty} or None,
+    warnings). Used only when as_of is under FRESH_MINUTES old."""
+    if pdoc is None:
+        return None, []
+    rows = pdoc.get("positions") if isinstance(pdoc, dict) else None
+    as_of = parse_utc(pdoc.get("as_of")) if isinstance(pdoc, dict) else None
+    if not isinstance(rows, list) or as_of is None:
+        return None, ["the broker positions file needs \"as_of\" and a \"positions\" list: not used"]
+    age = (now - as_of).total_seconds()
+    if not -60 <= age <= FRESH_MINUTES * 60:
+        return None, ["the broker positions are from %s UTC, not the last %d minutes: not used"
+                      % (as_of.strftime("%Y-%m-%d %H:%M"), FRESH_MINUTES)]
+    out = {}
+    for p in rows:
+        sym = str((p or {}).get("symbol") or "").strip().upper()
+        n = _f((p or {}).get("qty"))
+        if not sym or n is None:
+            raise RiskError("a broker position needs a symbol and a qty, got %r" % (p,))
+        n = -abs(n) if str(p.get("side", "")).lower() == "short" else n
+        out[sym] = out.get(sym, 0.0) + n
+    return out, []
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Check proposed orders against your limits (trader-risk).")
     ap.add_argument("--orders", default="trader/orders.json")
@@ -780,6 +902,8 @@ def main(argv=None):
                     help="your account; if missing, a fresh account funded with the budget")
     ap.add_argument("--prices", default="trader/prices.json")
     ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed today")
+    ap.add_argument("--positions", default="trader/state/positions.json",
+                    help="what the broker holds now: {\"as_of\": time, \"positions\": get_all_positions}")
     ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
     ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
     ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")
@@ -799,7 +923,9 @@ def main(argv=None):
         pdoc = read_json(a.prices, "prices", required=False) or {}
         prices, times = load_prices(pdoc)
         state = read_json(a.state, "broker state", required=False)
-        res = check(orders, cfg, portfolio, prices, state, a.today, now, times)
+        held, pos_warn = load_positions(read_json(a.positions, "broker positions", required=False), now)
+        res = check(orders, cfg, portfolio, prices, state, a.today, now, times, broker_positions=held)
+        res["warnings"].extend(pos_warn)
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
         if not a.no_write:

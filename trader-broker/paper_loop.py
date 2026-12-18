@@ -99,6 +99,10 @@ def config(raw):
     if not cfg["max_loss_per_trade_usd"]:
         raise LoopError("planned risk cap must be at least one cent")
     cfg.update(allow_margin=False, allow_short=False, allow_options=False, require_stop=True)
+    try:
+        risk.validate_config(cfg)
+    except risk.RiskError as exc:
+        raise LoopError(str(exc)) from None
     return cfg
 
 
@@ -307,7 +311,8 @@ class Runner:
             if eod_flat and terminal and remaining >= 0:
                 remaining = Decimal(0)
             for leg in legs:
-                if (leg["type"] == "stop" and leg["status"] in WORKING_STOP
+                if (leg["type"] == "stop"
+                        and (leg["status"] in WORKING_STOP or (leg["status"] == "held" and status == "filled"))
                         and number(leg["stop_price"]) == number(rec["stop"])
                         and number(leg["qty"]) - number(leg["filled_qty"]) == remaining):
                     stop_ok = True
@@ -501,7 +506,7 @@ class Runner:
                                  opening["high"], opening["low"])
             plan = dict(plan, symbol=symbol, date=day, setup="orb", entry_time=trigger["time"])
             budget = self.cfg["budget"]
-            budget_buffer = round(budget * float(self.cfg["cash_buffer_pct"] or 0) / 100, 2)
+            budget_buffer = round(budget * (risk.limit(self.cfg, "cash_buffer_pct") or 0) / 100, 2)
             spendable_cash = min(cash - buffer, budget - budget_buffer - portfolio["allocated"])
             sized = size.size_trade(plan, self.cfg, budget=budget,
                                     limit=plan["entry"], today=day, spendable_cash=spendable_cash)
