@@ -335,7 +335,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     budget = float(budget if budget is not None else (c.get("budget") or 0))
     if budget <= 0:
         raise SizeError("no budget: pass --budget or set \"budget\" in trader/config.json")
-    buf_pct = _f(c.get("cash_buffer_pct")) or 0.0
+    buf_pct = 0.0 if c.get("cash_buffer_pct") == "off" else float(c.get("cash_buffer_pct") or 0)
     if not 0 <= buf_pct < 100:
         raise SizeError("cash_buffer_pct must be between 0 and 100")
 
