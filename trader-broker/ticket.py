@@ -38,6 +38,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -198,9 +199,25 @@ def is_bracket(order):
     return oc == "bracket" or (not oc and legs)
 
 
-def max_loss(order):
-    """(dollars, stop) lost if the stop fills exactly at the stop, or (None, stop)."""
+def verdict_loss(rv):
+    """(ok, dollars): trader-risk's max loss for this order, measured from the fresh price.
+    Not ok when risk.json holds something that is not a finite, non-negative number."""
+    v = (rv or {}).get("max_loss")
+    if v is None:
+        return True, None
+    f = None if isinstance(v, bool) else _f(v)
+    if f is None or not math.isfinite(f) or f < 0:
+        return False, None
+    return True, round(f, 2)
+
+
+def max_loss(order, rv=None):
+    """(dollars, stop) lost if the stop fills exactly at the stop, or (None, stop).
+    With trader-risk's verdict, its max loss (from the fresh price) is the one used."""
     stop = _f(order.get("stop_loss_stop_price")) or _f((order.get("plan") or {}).get("stop"))
+    if rv is not None and "max_loss" in rv:
+        ok, loss = verdict_loss(rv)
+        return (loss if ok else None), stop
     q = _f(order.get("qty"))
     if not stop or not q:
         return None, stop
@@ -217,7 +234,7 @@ def max_loss(order):
     return round(q * int(round(risk * 100)) / 100.0, 2), stop
 
 
-def plain_parts(order):
+def plain_parts(order, rv=None):
     """The ticket in plain words, one part per line."""
     side = str(order.get("side", "")).upper()
     sym = order.get("symbol", "?")
@@ -233,7 +250,7 @@ def plain_parts(order):
             parts.append(leg)
         if order.get("take_profit_limit_price") is not None:
             parts.append("take-profit %s" % _p(order["take_profit_limit_price"]))
-        loss, stop = max_loss(order)
+        loss, stop = max_loss(order, rv)
         if loss is not None:
             parts.append("max loss about %s if the stop fills at %s (it can fill worse in a fast market)"
                          % (_money(loss), _p(stop)))
@@ -254,13 +271,13 @@ def plain_parts(order):
     return ["%s %s, %s, %s" % (side, what, how, tif)]
 
 
-def plain(order):
+def plain(order, rv=None):
     """BUY $1,250 of AAPL, market order, good for today
     BUY 8 TSLA, market, good for today / stop-loss 358.32 / take-profit 370.04 / max loss about $46.88 ..."""
-    return " / ".join(plain_parts(order))
+    return " / ".join(plain_parts(order, rv))
 
 
-def amount_numbers(order):
+def amount_numbers(order, rv=None):
     nums = []
     for k in ("notional", "qty", "limit_price", "stop_loss_stop_price", "take_profit_limit_price",
               "stop_loss_limit_price"):
@@ -268,13 +285,13 @@ def amount_numbers(order):
             v = _f(order[k])
             if v is not None:
                 nums.append(v)
-    loss, _ = max_loss(order)
+    loss, _ = max_loss(order, rv)
     if loss is not None:
         nums.append(loss)
     return nums
 
 
-def parse_yes(reply, order, batch_symbols=()):
+def parse_yes(reply, order, batch_symbols=(), rv=None):
     """Is this reply an explicit yes for THIS one order? Returns (ok, why).
     Only "yes"/"y" followed by plain words about this order (place it, the side, the symbol,
     its amounts) counts; any other word, and any number that is not this order's, is refused."""
@@ -308,12 +325,12 @@ def parse_yes(reply, order, batch_symbols=()):
         return False, "the reply says more than yes (%s); ask again" % ", ".join(dict.fromkeys(extra))
     nums = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", raw)]
     if nums:
-        want = amount_numbers(order)
+        want = amount_numbers(order, rv)
         wrong = [n for n in nums if not any(abs(n - w) < 0.005 for w in want)]
         if wrong:
             return False, "the reply says %s, but this order is %s" % (
-                ", ".join(_str_num(n) for n in wrong), plain(order))
-    return True, "explicit yes for %s" % plain(order)
+                ", ".join(_str_num(n) for n in wrong), plain(order, rv))
+    return True, "explicit yes for %s" % plain(order, rv)
 
 
 # ---------------------------------------------------------------- state
@@ -350,6 +367,9 @@ def status_of(order, risk, state, today):
         return False, "NOT READY: " + why, None
     if rv.get("verdict") != "PASS":
         return False, "BLOCKED by trader-risk: " + "; ".join(rv.get("reasons", [])), rv
+    if not verdict_loss(rv)[0]:
+        return False, ("NOT READY: the risk check's max loss (%r) is not a valid amount; run check.py again"
+                       % (rv.get("max_loss"),)), None
     rec = latest(state, fp, today)
     if rec:
         st = rec.get("status")
@@ -374,7 +394,7 @@ def render(order, idx, total, cfg, risk, state, today):
     paper = cfg.get("paper", True)
     acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
     lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, "Interactive Brokers" if broker == "ibkr" else "Alpaca")]
-    for part in plain_parts(order):
+    for part in plain_parts(order, rv):
         lines.append("  " + part)
     if order.get("why"):
         lines.append("  why: " + order["why"])
@@ -400,8 +420,8 @@ def render(order, idx, total, cfg, risk, state, today):
 
 def ticket_json(order, idx, cfg, risk, state, today):
     ready, label, rv = status_of(order, risk, state, today)
-    loss, stop = max_loss(order)
-    return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
+    loss, stop = max_loss(order, rv)
+    return {"index": idx, "ready": ready, "status": label, "plain": plain(order, rv),
             "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
             "broker": cfg.get("broker", "alpaca"), "tool": "place_stock_order",
             "tool_input": tool_input(order), "why": order.get("why", ""),
@@ -522,19 +542,19 @@ def cmd_approve(a):
     ready, label, rv = status_of(order, risk, state, today)
     if not ready:
         raise TicketError("order %d is not ready: %s" % (a.index, label))
-    ok, why = parse_yes(a.reply, order, [o.get("symbol", "") for o in orders])
+    ok, why = parse_yes(a.reply, order, [o.get("symbol", "") for o in orders], rv)
     if not ok:
         print("Not recorded: %s. Ask the user again with the ticket for order %d." % (why, a.index))
         return 1
-    loss, stop = max_loss(order)
+    loss, stop = max_loss(order, rv)
     rec = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order),
            "symbol": str(order.get("symbol", "")).upper(), "side": order.get("side"),
            "qty": order.get("qty"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
-           "plain": plain(order), "status": "approved", "reply": a.reply,
+           "plain": plain(order, rv), "status": "approved", "reply": a.reply,
            "paper": bool(cfg.get("paper", True)), "broker": cfg.get("broker", "alpaca")}
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
-    print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
+    print("Recorded your yes for order %d: %s." % (a.index, plain(order, rv)))
     if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
         print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
     else:
