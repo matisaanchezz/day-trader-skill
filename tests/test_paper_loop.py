@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from http.client import IncompleteRead
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 from urllib.error import HTTPError
 
 from _load import FIX, load
@@ -16,6 +16,8 @@ loop = load("trader-broker", "paper_loop")
 FIXTURE = Path(FIX) / "trader-entry" / "TSLA-2026-10-19-5m.json"
 START = dt.datetime(2026, 10, 19, 13, 30)
 BREAKOUT = dt.datetime(2026, 10, 19, 14, 15)
+CLOSE = START + dt.timedelta(hours=6, minutes=30)
+NEXT_OPEN = START + dt.timedelta(days=1)
 
 
 class Broker:
@@ -27,12 +29,14 @@ class Broker:
         self.orders = {}
         self.holdings = []
         self.extra_orders = []
+        self.closures = []
+        self.close = CLOSE
         self.lost_ack = self.drop_submission = False
         self.truncated = False
 
     def clock(self):
-        return {"timestamp": loop.wire_time(self.now()), "is_open": True,
-                "next_close": loop.wire_time(START + dt.timedelta(hours=6, minutes=30))}
+        return {"timestamp": loop.wire_time(self.now()), "is_open": self.now() < self.close,
+                "next_close": loop.wire_time(self.close), "next_open": loop.wire_time(NEXT_OPEN)}
 
     def session_start(self, day):
         return START
@@ -46,8 +50,8 @@ class Broker:
                 "cash": "100000", "buying_power": "200000"}
 
     def list_orders(self, status, after=None):
-        return [row for row in self.orders.values() if status == "all" or row["status"] in loop.ACTIVE
-                ] + (self.extra_orders if status == "all" else [])
+        return [row for row in [*self.orders.values(), *self.extra_orders]
+                if status == "all" or row["status"] in loop.ACTIVE]
 
     def positions(self):
         return self.holdings
@@ -70,6 +74,13 @@ class Broker:
         self.cancellations.append(order_id)
         next(row for row in self.orders.values() if row["id"] == order_id)["status"] = "canceled"
 
+    def close_position(self, client_id, symbol, qty):
+        self.closures.append((symbol, qty))
+        row = {"id": "id-" + client_id, "client_order_id": client_id, "type": "market", "status": "new",
+               "symbol": symbol, "qty": str(abs(qty)), "filled_qty": "0", "side": "sell" if qty > 0 else "buy"}
+        self.orders[client_id] = row
+        return row
+
 
 class PaperLoop(unittest.TestCase):
     def setUp(self):
@@ -83,12 +94,13 @@ class PaperLoop(unittest.TestCase):
         self.runner = self.make_runner()
 
     def make_runner(self, cfg=None, paper=True):
-        return loop.Runner(self.broker, loop.Journal(self.state if paper else None), cfg or {},
+        return loop.Runner(self.broker, loop.Journal(self.state if paper else None),
+                           {"max_loss_per_trade_usd": 50, **(cfg or {})},
                            lambda: self.now, self.events.append, self.kill.exists, paper=paper)
 
     def tick(self, *symbols, at=BREAKOUT):
         self.now = at
-        self.runner.tick(symbols or ["TSLA"])
+        return self.runner.tick(symbols or ["TSLA"])
 
     def test_dry_run_checks_and_reserves_but_never_submits(self):
         self.runner = self.make_runner(paper=False)
@@ -169,21 +181,30 @@ class PaperLoop(unittest.TestCase):
         leg = {"side": "sell", "symbol": "TSLA", "status": "new", "qty": row["qty"], "filled_qty": "0"}
         row["legs"] = [dict(leg, type="stop", id="stop", stop_price=order["stop_loss_stop_price"]),
                        dict(leg, type="limit", id="target", limit_price=order["take_profit_limit_price"])]
-        self.broker.holdings = [{"symbol": "TSLA", "qty": row["qty"], "current_price": "365"}]
+        self.broker.holdings = [{"symbol": "TSLA", "qty": row["qty"], "current_price": "365",
+                                 "cost_basis": "2913.44"}]
         self.kill.touch()
         self.tick("AAPL")
         self.assertEqual(self.broker.cancellations, [])
         self.assertEqual(self.events[-1]["reason"], "kill switch is active")
 
-    def test_position_mismatch_and_untracked_closed_orders_block_entries(self):
+    def test_position_mismatch_and_untracked_open_orders_block_entries(self):
         self.broker.holdings = [{"symbol": "TSLA", "qty": "1", "current_price": "365"}]
-        self.broker.extra_orders = [{"id": "external-filled-order", "status": "filled"}]
+        self.broker.extra_orders = [{"id": "external-open-order", "status": "new"}]
         self.tick()
         self.assertIn("positions do not match", self.events[-1]["reason"])
         self.assertIn("untracked orders", self.events[-1]["reason"])
         self.assertEqual(self.broker.submissions, [])
 
-    def test_default_trade_count_and_per_trade_limit(self):
+    def test_untracked_terminal_orders_do_not_block_entries_when_flat(self):
+        self.broker.extra_orders = [{"id": "external-" + status, "status": status}
+                                    for status in ("canceled", "expired", "rejected", "filled")]
+        self.tick()
+        self.assertEqual(len(self.broker.submissions), 1)
+        self.assertFalse(any(e["event"] == "halt" for e in self.events))
+
+    def test_default_trade_count_and_explicit_per_trade_dollar_limit(self):
+        self.runner = self.make_runner({"budget": 20000})
         for symbol in ("TSLA", "AAPL", "MSFT", "NVDA"):
             self.tick(symbol)
         self.assertEqual(len(self.broker.submissions), 3)
@@ -230,13 +251,162 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(verdict["verdict"], "BLOCK")
         self.assertIn("cash: leaves $573.12 cash, under your 10% buffer of $640", verdict["reasons"])
 
-    def test_sizes_down_to_the_broker_cash_buffer_without_a_configured_budget(self):
+    def test_sizes_down_to_the_broker_cash_buffer_with_the_default_budget(self):
         self.runner = self.make_runner({"max_position_pct": 100})
         account = dict(self.broker.account(), cash="6400", buying_power="6400")
         with patch.object(self.broker, "account", return_value=account):
             self.tick()
             self.tick("AAPL")
         self.assertEqual([order["qty"] for _, order in self.broker.submissions], ["8", "7"])
+
+    def test_percent_cap_sizes_whole_shares_at_default_budget_and_configurable_rate(self):
+        self.runner = loop.Runner(self.broker, loop.Journal(self.state), {"max_order_usd": 10000},
+                                  lambda: self.now, self.events.append, paper=True)
+        self.tick()
+        order = self.broker.submissions[0][1]
+        self.assertEqual(self.runner.cfg["budget"], 10000)
+        self.assertEqual(order["qty"], "17")
+        self.assertEqual(order["plan"]["max_loss"], 99.62)
+        self.assertEqual(loop.config({"budget": 5000, "risk_per_trade_pct": 0.75})["max_loss_per_trade_usd"], 37.50)
+        self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 10)
+        self.assertEqual(loop.config({"max_loss_per_trade_usd": 125})["max_loss_per_trade_usd"], 100)
+
+    def test_eod_uses_early_close_cancels_then_flattens_and_waits_until_next_open(self):
+        self.broker.close = CLOSE - dt.timedelta(hours=3)
+        self.tick()
+        parent = next(iter(self.broker.orders.values()))
+        parent.update(status="partially_filled", filled_qty="2")
+        self.broker.holdings = [{"symbol": "TSLA", "qty": "2"}]
+        threshold = self.broker.close - dt.timedelta(minutes=10)
+        self.tick("AAPL", at=threshold - dt.timedelta(seconds=1))
+        self.assertEqual(self.broker.cancellations, [])
+        self.assertEqual(self.broker.closures, [])
+        self.assertIsNone(self.tick("AAPL", at=threshold))
+        self.assertEqual(self.broker.cancellations, [parent["id"]])
+        self.assertEqual(self.broker.closures, [])
+        self.assertIsNone(self.tick("AAPL", at=threshold + dt.timedelta(seconds=15)))
+        self.assertEqual(self.broker.closures, [("TSLA", 2)])
+        self.assertEqual(self.events[-1]["event"], "eod_close_submitted")
+        close_order = list(self.broker.orders.values())[-1]
+        self.tick("AAPL", at=threshold + dt.timedelta(seconds=30))
+        self.assertEqual(self.broker.closures, [("TSLA", 2)])
+        self.assertEqual(self.broker.cancellations, [parent["id"]])
+        close_order.update(status="filled", filled_qty="2")
+        self.tick("AAPL", at=threshold + dt.timedelta(seconds=45))
+        self.assertEqual(self.broker.closures, [("TSLA", 2)])
+        self.assertIn("position does not match", self.events[-1]["reason"])
+        self.broker.holdings = []
+        self.assertEqual(self.tick("AAPL", at=threshold + dt.timedelta(seconds=60)), NEXT_OPEN)
+        self.assertEqual(self.events[-1]["event"], "eod_flat")
+        record = loop.Journal(self.state).state["orders"][parent["client_order_id"]]
+        self.assertTrue(record["settled"])
+        self.assertEqual((record["status"], record["filled_qty"], record["remaining"]), ("canceled", "2", "0"))
+        self.assertEqual(len(self.broker.submissions), 1)
+
+    def test_eod_saves_final_status_of_canceled_unfilled_entry(self):
+        self.tick()
+        client_id, _ = self.broker.submissions[0]
+        self.assertEqual(self.runner.orders[client_id]["status"], "reserved")
+        threshold = CLOSE - dt.timedelta(minutes=10)
+        self.tick(at=threshold)
+        self.assertEqual(self.tick(at=threshold + dt.timedelta(seconds=15)), NEXT_OPEN)
+        record = loop.Journal(self.state).state["orders"][client_id]
+        self.assertEqual((record["status"], record["filled_qty"], record["remaining"]), ("canceled", "0", "0"))
+        self.assertTrue(record["settled"])
+
+    def test_eod_releases_missing_unacknowledged_reservation_when_flat(self):
+        self.broker.drop_submission = True
+        self.tick()
+        client_id, _ = self.broker.submissions[0]
+        self.assertIn("submission_uncertain", [event["event"] for event in self.events])
+        self.tick(at=BREAKOUT + dt.timedelta(minutes=1))
+        self.assertIn("order not found", self.events[-1]["reason"])
+
+        self.assertEqual(self.tick(at=CLOSE - dt.timedelta(minutes=10)), NEXT_OPEN)
+        self.assertEqual(self.events[-2]["event"], "eod_reservation_released")
+        self.assertEqual(self.events[-1]["event"], "eod_flat")
+        self.runner = self.make_runner()
+        record = self.runner.orders[client_id]
+        self.assertEqual(record["status"], "not_found_at_eod")
+        self.assertTrue(record["settled"])
+        portfolio = self.runner.reconcile(NEXT_OPEN.date().isoformat(), cancel_entries=False)
+        self.assertEqual(portfolio["allocated"], 0)
+
+    def test_configured_close_window_blocks_dry_run_entries_without_writes(self):
+        self.runner = self.make_runner({"eod_close_minutes": 30, "wait_for_open": False}, paper=False)
+        self.broker.close = BREAKOUT + dt.timedelta(minutes=30)
+        with patch.object(self.broker, "chart", wraps=self.broker.chart) as chart:
+            self.assertIsNone(self.tick())
+        chart.assert_not_called()
+        self.assertEqual(self.broker.cancellations, [])
+        self.assertEqual(self.broker.closures, [])
+        self.assertEqual(self.broker.submissions, [])
+
+    def test_eod_attempts_other_positions_after_a_close_rejection(self):
+        self.broker.holdings = [{"symbol": symbol, "qty": "2"} for symbol in ("AAPL", "TSLA")]
+        close = self.broker.close_position
+
+        def close_position(client_id, symbol, qty):
+            if symbol == "AAPL":
+                raise loop.OrderRejected("POST /v2/orders returned HTTP 422")
+            return close(client_id, symbol, qty)
+
+        with patch.object(self.broker, "close_position", side_effect=close_position):
+            self.tick(at=CLOSE - dt.timedelta(minutes=10))
+        self.assertEqual(self.broker.closures, [("TSLA", 2)])
+        self.assertEqual(self.events[-2]["event"], "eod_close_submitted")
+        self.assertEqual(self.events[-1]["event"], "halt")
+        self.assertIn("AAPL: POST /v2/orders returned HTTP 422", self.events[-1]["reason"])
+
+    def test_loop_sleeps_to_broker_open_then_runs_open_session(self):
+        self.now = START - dt.timedelta(minutes=5)
+        market = {"timestamp": loop.wire_time(self.now), "is_open": False, "next_open": loop.wire_time(START)}
+
+        def sleep(seconds):
+            if self.now < START:
+                self.now += dt.timedelta(seconds=seconds)
+            else:
+                raise KeyboardInterrupt
+
+        with (patch.object(loop, "Alpaca", return_value=self.broker),
+              patch.object(loop.entry, "utc_now", side_effect=lambda: self.now),
+              patch.object(loop, "emit", side_effect=self.events.append),
+              patch.object(loop.time, "sleep", side_effect=sleep) as wait,
+              patch.object(self.broker, "clock", side_effect=lambda: market if self.now < START else Broker.clock(self.broker)),
+              patch.object(loop.risk, "window_check", return_value=([], [])),
+              patch.object(self.broker, "session_start", wraps=self.broker.session_start) as session):
+            self.assertEqual(loop.main(["--symbols", "TSLA", "--kill-file", str(self.kill)]), 130)
+        self.assertEqual(wait.call_args_list, [call(300), call(15)])
+        self.assertEqual(self.events[-1]["event"], "waiting_for_open")
+        session.assert_called_once_with("2026-10-19")
+        with patch.object(self.broker, "clock", return_value=market):
+            self.runner = self.make_runner({"wait_for_open": False}, paper=False)
+            self.assertIsNone(self.tick(at=START - dt.timedelta(minutes=5)))
+
+    def test_long_poll_wakes_at_close_window_then_retries_until_flat(self):
+        threshold = CLOSE - dt.timedelta(minutes=10)
+        self.now = threshold - dt.timedelta(minutes=5)
+        self.broker.holdings = [{"symbol": "TSLA", "qty": "2"}]
+
+        def sleep(seconds):
+            if self.now >= threshold + dt.timedelta(seconds=15):
+                raise KeyboardInterrupt
+            self.now += dt.timedelta(seconds=seconds)
+            if self.now > threshold:
+                exit_order = next(iter(self.broker.orders.values()))
+                exit_order.update(status="filled", filled_qty="2")
+                self.broker.holdings = []
+
+        with (patch.object(loop, "Alpaca", return_value=self.broker),
+              patch.object(loop.entry, "utc_now", side_effect=lambda: self.now),
+              patch.object(loop, "emit", side_effect=self.events.append),
+              patch.object(loop.time, "sleep", side_effect=sleep) as wait):
+            self.assertEqual(loop.main(["--paper", "--symbols", "TSLA", "--every", "3600",
+                                        "--state", str(self.state), "--kill-file", str(self.kill)]), 130)
+        self.assertEqual(self.broker.closures, [("TSLA", 2)])
+        self.assertEqual(wait.call_args_list, [call(300), call(15),
+                         call((NEXT_OPEN - threshold).total_seconds() - 15)])
+        self.assertEqual(self.events[-1]["event"], "waiting_for_open")
 
     def test_stale_data_and_incomplete_range_are_rejected(self):
         self.tick(at=BREAKOUT + dt.timedelta(minutes=5))
@@ -272,6 +442,19 @@ class PaperLoop(unittest.TestCase):
 
 
 class AlpacaAdapter(unittest.TestCase):
+    def test_eod_closure_uses_fixed_paper_host(self):
+        keys = {"APCA_API_KEY_ID": "test-key", "APCA_API_SECRET_KEY": "test-secret"}
+        with patch.dict(os.environ, keys):
+            client = loop.Alpaca("iex", paper=True)
+        with patch.object(client, "request") as request:
+            client.close_position("exit-id", "TSLA", loop.number("2.5"))
+        request.assert_called_once_with("https://paper-api.alpaca.markets", "/v2/orders", method="POST",
+                                        payload={"client_order_id": "exit-id", "symbol": "TSLA", "qty": "2.5",
+                                                 "side": "sell", "type": "market", "time_in_force": "day"})
+        client.paper = False
+        with self.assertRaisesRegex(loop.LoopError, "require --paper"):
+            client.close_position("exit-id", "TSLA", 1)
+
     def test_validation_rejection_is_definitive_but_duplicate_id_is_ambiguous(self):
         keys = {"APCA_API_KEY_ID": "test-key", "APCA_API_SECRET_KEY": "test-secret"}
         with patch.dict(os.environ, keys):
