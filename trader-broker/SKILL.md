@@ -33,8 +33,8 @@ Two yeses from the user, one PASS from the rules. No yes, no order.
 `${CLAUDE_SKILL_DIR}` below is this skill's folder (where this SKILL.md lives).
 
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/ticket.py" show                     # every ticket, READY or not
-python3 "${CLAUDE_SKILL_DIR}/ticket.py" approve --index 1 --reply "yes"
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" show --account-number PA3XXXXXXX       # every ticket, READY or not
+python3 "${CLAUDE_SKILL_DIR}/ticket.py" approve --index 1 --reply "yes" --account-number PA3XXXXXXX
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" result --index 1 --status placed --broker-id ID --filled-qty 8 --filled-price 364.20
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" fill --symbol TSLA --side sell --qty 8 --price 370.04
 python3 "${CLAUDE_SKILL_DIR}/ticket.py" flatten --symbol TSLA --qty 8
@@ -212,11 +212,19 @@ that draft orders to Needs approval too.
 
 ## Steps: the entry
 
+0. Check which account the connector really uses: call `get_account_info`
+   (read only) and pass its account number to `show` and `approve` as
+   `--account-number` (Alpaca paper accounts start with `PA`; IBKR paper with
+   `DU`), or `--account-mode paper|live`. `trader/config.json` alone does not
+   prove anything: if the broker is on a live account and the config says
+   `"paper": true` (or the other way round), no ticket is READY and `approve`
+   refuses. Without the flag, the ticket says `NOT VERIFIED` with a warning.
+   Never switch either side yourself; tell the user.
 1. `ticket.py show`. Only READY tickets go to the user. A ticket that is NOT
    READY or BLOCKED goes back to `/trader-risk`.
 2. Show ONE ticket and ask: "Place this order? Reply yes or no." One order
    per question. Never offer "yes to all".
-3. Run `ticket.py approve --index N --reply "<the user's reply, word for word>"`.
+3. Run `ticket.py approve --index N --reply "<the user's reply, word for word>" --account-number <from get_account_info>`.
    If it prints "Not recorded", the reply was not an explicit yes for this
    order (for example "sure", "yes to all", or a yes that names a different
    stock or amount). Ask again. Never turn a reply into a yes yourself.
@@ -237,9 +245,14 @@ that draft orders to Needs approval too.
 - By `flat_by` (15:55 New York), anything still open gets closed:
   1. Ask Alpaca how many shares are held: `get_open_position` (read only).
   2. `ticket.py flatten --symbol TSLA --qty 8` writes a market sell for those
-     shares to `trader/orders.json`.
+     shares to `trader/orders.json`. `--qty` is required and comes from the
+     broker, never from `trader/portfolio.json`; if `get_open_position` finds
+     nothing, there is nothing to flatten.
   3. `/trader-risk`. A sell that only closes what the user holds is never
-     blocked by the daily limits or the entry window.
+     blocked by the daily limits or the entry window. The ticket's
+     `broker_qty` (or a fresh `trader/state/positions.json`) is what tells
+     trader-risk the broker holds those shares; without it the sell is
+     blocked as a possible short.
   4. `ticket.py show`, then the user's yes for that one order, as above.
   5. The bracket's stop-loss and take-profit still hold those shares, so
      Alpaca rejects a new sell until they are canceled: `get_orders` (status
@@ -249,7 +262,7 @@ that draft orders to Needs approval too.
 ## Example: the reel
 
 ```
-ORDER 1 of 1, PAPER account, Alpaca
+ORDER 1 of 1, PAPER account (verified with the broker), Alpaca
   BUY 8 TSLA, market, good for today
   stop-loss 358.32
   take-profit 370.04
