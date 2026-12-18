@@ -22,7 +22,8 @@ QUOTE_TIME = datetime.datetime(2026, 10, 19, 14, 52, 13)   # Yahoo's TSLA quote 
 # v1's rules with every day-trade check switched off: the long-term checks still hold
 V1 = {"budget": 5000, "cash_buffer_pct": 10, "max_position_pct": 25, "max_order_usd": 2000, "min_order_usd": 5,
       "max_orders_per_day": 10, "require_stop": False, "no_entries_before": None, "no_entries_after": None,
-      "max_trades_per_day": 0, "max_daily_loss_usd": 0, "max_loss_per_trade_usd": 0, "min_reward_risk": 0}
+      "max_trades_per_day": "off", "max_daily_loss_usd": "off", "max_loss_per_trade_usd": "off",
+      "min_reward_risk": "off"}
 
 
 def at(text):
@@ -147,7 +148,7 @@ class DayTradeChecks(unittest.TestCase):
         o["plan"] = {"entry": 364.18}
         res = self.one(o)
         self.assertIn("stop: no stop", reasons(res))
-        res = self.one(o, require_stop=False, min_reward_risk=0)
+        res = self.one(o, require_stop=False, min_reward_risk="off")
         self.assertEqual(verdicts(res), ["PASS"])
         self.assertIn("no stop", warnings(res))
 
@@ -418,7 +419,7 @@ class V1Checks(unittest.TestCase):
         self.assertAlmostEqual(r["value_usd"], 180.22)
 
     def test_margin(self):
-        r = check.check([buy("KO", 1500)], v1(cash_buffer_pct=0, max_position_pct=100),
+        r = check.check([buy("KO", 1500)], v1(cash_buffer_pct="off", max_position_pct=100),
                         portfolio={"cash": 1000, "positions": []}, today=V1_TODAY)["results"][0]
         self.assertIn("margin", " ".join(r["reasons"]))
 
@@ -458,6 +459,87 @@ class V1Checks(unittest.TestCase):
     def test_live_account_warns(self):
         res = check.check([buy("KO", 100)], v1(paper=False), today=V1_TODAY)
         self.assertIn("LIVE", res["warnings"][0])
+
+
+class ConfigLimits(unittest.TestCase):
+    """0, null, NaN and other bad limits are refused, never read as "no limit"."""
+
+    def run_check(self, **over):
+        return check.check([tsla(qty="9")], cfg(**over), now=at(NOW))
+
+    def test_zero_null_and_nan_are_refused_for_every_limit(self):
+        for key in check.LIMITS:
+            for bad in (0, None, float("nan"), float("inf"), -1, "50", True):
+                with self.assertRaises(check.RiskError, msg="%s=%r" % (key, bad)) as e:
+                    self.run_check(**{key: bad})
+                self.assertIn(key, str(e.exception))
+                self.assertIn('"off"', str(e.exception))
+
+    def test_counters_and_percents_have_a_range(self):
+        for key, bad in (("max_trades_per_day", 2.5), ("max_orders_per_day", 0.5), ("max_position_pct", 101),
+                         ("cash_buffer_pct", 100)):
+            with self.assertRaises(check.RiskError, msg=key):
+                self.run_check(**{key: bad})
+        self.assertEqual(verdicts(self.run_check(max_trades_per_day=3.0, max_position_pct=100)), ["BLOCK"])
+
+    def test_min_order_budget_and_switches(self):
+        for over in ({"min_order_usd": float("nan")}, {"min_order_usd": None}, {"min_order_usd": -5},
+                     {"budget": float("nan")}, {"budget": 0}, {"allow_short": "false"},
+                     {"require_stop": None}, {"paper": 1}):
+            with self.assertRaises(check.RiskError, msg=over):
+                self.run_check(**over)
+        self.assertEqual(verdicts(check.check([tsla()], cfg(min_order_usd=0, budget=None),
+                                              portfolio={"cash": 5000, "positions": []}, now=at(NOW))), ["PASS"])
+
+    def test_off_switches_a_limit_off_and_says_so(self):
+        res = self.run_check(max_loss_per_trade_usd="off")
+        self.assertEqual(verdicts(res), ["PASS"])
+        self.assertIn('max_loss_per_trade_usd is "off" in your config: that limit is not checked', res["warnings"])
+        self.assertIn("(no limit: off)", " ".join(res["results"][0]["info"]))
+        self.assertIn("WARNING: max_loss_per_trade_usd is \"off\"", check.report(res))
+        res = self.run_check(max_loss_per_trade_usd="off", max_trades_per_day="off")
+        self.assertIn("of unlimited (off) trades", " ".join(res["results"][0]["info"]))
+        res = self.run_check(max_loss_per_trade_usd="off", max_daily_loss_usd="off")
+        self.assertIn("no limit (off) on daily loss", " ".join(res["results"][0]["info"]))
+
+    def test_each_limit_still_blocks_with_a_number(self):
+        order = {"symbol": "TSLA", "side": "buy", "qty": "8", "type": "market", "time_in_force": "day",
+                 "order_class": "bracket", "take_profit_limit_price": "370.04", "stop_loss_stop_price": "358.32",
+                 "plan": {"entry": 364.18, "stop": 358.32, "target": 370.04}}
+        st = {"orders": [placed("AAPL", max_loss=120.0)]}
+        for over, want in (({"max_order_usd": 1000}, "size:"), ({"max_position_pct": 10}, "position:"),
+                           ({"cash_buffer_pct": 60}, "cash:"), ({"max_loss_per_trade_usd": 10}, "loss:"),
+                           ({"min_reward_risk": 2}, "reward:risk:"), ({"max_daily_loss_usd": 150}, "daily loss:"),
+                           ({"max_trades_per_day": 1}, "trades:"), ({"max_orders_per_day": 1}, "daily limit:")):
+            res = check.check([order], cfg(**over), state=st, now=at(NOW))
+            self.assertEqual(verdicts(res), ["BLOCK"], over)
+            self.assertIn(want, reasons(res), over)
+
+    def test_the_window_off_warns_that_market_hours_are_not_checked(self):
+        res = check.check([tsla()], cfg(no_entries_before=None, no_entries_after=None), now=at("2026-10-17 10:15"))
+        self.assertIn("entries are not checked against market hours", " ".join(res["warnings"]))
+        self.assertNotIn("market hours", " ".join(check.check([tsla()], cfg(), now=at(NOW))["warnings"]))
+
+    def test_cli_refuses_nan_zero_and_null_in_the_config_file(self):
+        with open(CFG_PATH) as fh:
+            text = fh.read()
+        with tempfile.TemporaryDirectory() as d:
+            none = os.path.join(d, "none")
+            out = os.path.join(d, "risk.json")
+            for key in check.LIMITS:
+                for bad in ("NaN", "Infinity", "-Infinity", "0", "null", "1e999"):
+                    c = os.path.join(d, "config.json")
+                    with open(c, "w") as fh:
+                        fh.write(json.dumps(json.loads(text), indent=2).replace(
+                            '"%s": %s' % (key, json.dumps(json.loads(text)[key])), '"%s": %s' % (key, bad)))
+                    err = io.StringIO()
+                    with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                        code = check.main(["--orders", TSLA_PATH, "--config", c, "--portfolio", none,
+                                           "--prices", none, "--state", none, "--now", NOW, "--out", out])
+                    self.assertEqual(code, 1, (key, bad))
+                    self.assertIn(key if bad not in ("NaN", "Infinity", "-Infinity") else bad, err.getvalue())
+                    self.assertNotIn("Traceback", err.getvalue())
+                    self.assertFalse(os.path.exists(out), (key, bad))
 
 
 class Cli(unittest.TestCase):

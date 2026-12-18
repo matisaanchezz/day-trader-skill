@@ -241,7 +241,7 @@ class PaperLoop(unittest.TestCase):
         self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
 
     def test_configured_budget_covers_pending_and_filled_buys_together(self):
-        self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": 0})
+        self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": "off"})
         self.tick()
         self.tick("AAPL")
         first_id, first = self.broker.submissions[0]
@@ -290,6 +290,10 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(loop.config({"budget": 5000, "risk_per_trade_pct": 0.75})["max_loss_per_trade_usd"], 37.50)
         self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 10)
         self.assertEqual(loop.config({"max_loss_per_trade_usd": 125})["max_loss_per_trade_usd"], 100)
+        for key in ("max_order_usd", "max_position_pct", "cash_buffer_pct", "min_reward_risk", "max_orders_per_day"):
+            for bad in (0, None, float("nan")):
+                with self.assertRaises(loop.LoopError, msg="%s=%r" % (key, bad)):
+                    loop.config({key: bad})
 
     def test_eod_uses_early_close_cancels_then_flattens_and_waits_until_next_open(self):
         self.broker.close = CLOSE - dt.timedelta(hours=3)
