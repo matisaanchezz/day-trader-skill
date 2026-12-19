@@ -508,6 +508,22 @@ class PaperLoop(unittest.TestCase):
         chart.assert_not_called()
         self.assertEqual(self.events[-1]["event"], "scanner_unavailable")
 
+    def test_caps_ranked_scanner_watchlist_but_not_explicit_symbols(self):
+        hits = ["A" + chr(ord("A") + i) for i in range(26)]
+        for cfg, override, expected in (({}, None, hits[:25]),
+                                        ({"scanner_watchlist_limit": 2}, None, hits[:2]),
+                                        ({"scanner_watchlist_limit": 2}, hits, hits)):
+            with self.subTest(cfg=cfg, override=override):
+                self.now = START
+                self.runner = self.make_runner(cfg, paper=False)
+                self.now = BREAKOUT
+                with (patch.object(loop, "scan_symbols", return_value=hits) as scan,
+                      patch.object(self.runner, "consider") as consider):
+                    consider.return_value = None
+                    self.runner.tick(override)
+                self.assertEqual(scan.call_count, int(override is None))
+                self.assertEqual([c.args[0] for c in consider.call_args_list], expected)
+
     def test_replay_requires_no_credentials(self):
         out = io.StringIO()
         with (patch.dict(os.environ, {}, clear=True), redirect_stdout(out),

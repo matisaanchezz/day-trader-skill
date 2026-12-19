@@ -105,13 +105,14 @@ def config(raw):
     cfg.update(budget=10000 if cfg["budget"] is None else cfg["budget"],
                risk_per_trade_pct=raw.get("risk_per_trade_pct", 1),
                max_trades_per_day=raw.get("max_trades_per_day", 9),
+               scanner_watchlist_limit=raw.get("scanner_watchlist_limit", 25),
                eod_close_minutes=raw.get("eod_close_minutes", 10),
                wait_for_open=raw.get("wait_for_open", True))
-    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_trades_per_day")
+    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_trades_per_day", "scanner_watchlist_limit")
     if "max_daily_loss_usd" in raw:
         keys += ("max_daily_loss_usd",)
     for key in keys:
-        integer = key in ("max_trades_per_day", "eod_close_minutes")
+        integer = key in ("max_trades_per_day", "eod_close_minutes", "scanner_watchlist_limit")
         value = cfg[key]
         if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
                 or (integer and value != int(value))):
@@ -472,7 +473,7 @@ class Runner:
             self.scan_day = day
             self.scan_watchlist = []
             try:
-                self.scan_watchlist = scan_symbols(now, timeout)
+                self.scan_watchlist = scan_symbols(now, timeout)[:int(self.cfg["scanner_watchlist_limit"])]
             except LoopError as exc:
                 self.log("scanner_unavailable", date=day, reason=str(exc))
             else:

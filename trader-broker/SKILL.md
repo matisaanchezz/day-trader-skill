@@ -147,8 +147,10 @@ python3 trader-broker/paper_loop.py --symbols TSLA AAPL --feed iex  # bypass the
 
 Without `--symbols`, the loop runs `trader-scanner daily` against
 `trader/universe.txt` on its first eligible open-market tick each New York
-session. It keeps the scanner's liquidity-ranked matches for that session;
-the opening-range breakout and risk gate still decide whether to enter.
+session. It keeps up to the top 25 liquidity-ranked matches for that session
+(`scanner_watchlist_limit` in the config overrides 25). The limit does not
+apply to explicit `--symbols`. The opening-range breakout and risk gate
+still decide whether to enter.
 No matches, a missing universe, or a failed scan means no new entries until
 the next session (or a restart). Check `scanner_watchlist` or
 `scanner_unavailable` in the output. The scan does not write a watchlist.
