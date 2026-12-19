@@ -139,9 +139,21 @@ Run from the repository root on a Unix-like system:
 
 ```bash
 python3 trader-broker/paper_loop.py --replay tests/fixtures/trader-entry/TSLA-2026-10-19-5m.json
-python3 trader-broker/paper_loop.py --symbols TSLA AAPL --feed iex
-python3 trader-broker/paper_loop.py --symbols TSLA AAPL --feed iex --paper
+python3 trader-scanner/scan.py universe                   # create/refresh trader/universe.txt
+python3 trader-broker/paper_loop.py --feed iex            # dry-run with the daily scanner
+python3 trader-broker/paper_loop.py --feed iex --paper
+python3 trader-broker/paper_loop.py --symbols TSLA AAPL --feed iex  # bypass the scanner
 ```
+
+Without `--symbols`, the loop runs `trader-scanner daily` against
+`trader/universe.txt` on its first eligible open-market tick each New York
+session. It keeps up to the top 25 liquidity-ranked matches for that session
+(`scanner_watchlist_limit` in the config overrides 25). The limit does not
+apply to explicit `--symbols`. The opening-range breakout and risk gate
+still decide whether to enter.
+No matches, a missing universe, or a failed scan means no new entries until
+the next session (or a restart). Check `scanner_watchlist` or
+`scanner_unavailable` in the output. The scan does not write a watchlist.
 
 Replay needs no keys or network. It steps through the recorded closed bars
 and logs what the risk gate would have allowed; it does not simulate fills or
@@ -151,18 +163,23 @@ environment without putting them in chat or source control. Use `--feed sip`
 only if your Alpaca plan provides real-time SIP data. The loop polls closed
 5-minute bars by default (`--interval 1m` is also supported).
 
-The loop reuses the opening-range breakout, midpoint stop, 2R target, bracket
+The loop reuses the opening-range breakout, midpoint stop, bracket
 sizer and `trader-risk` gate. It reads `trader/config.json` when present
-(`--config PATH` overrides it). Its default `budget` is $10,000 and
-`risk_per_trade_pct` is 1: up to $100 of planned loss per entry at the stop.
-Shares are rounded down from the risk cap divided by the entry-to-stop
-distance, and other constraints can reduce or block the order. An explicit
-`max_loss_per_trade_usd` can lower, but not raise, the percentage cap. The
-defaults of $150 of cumulative planned risk and 3 entries per New York
-session still include reserved orders and are not reset by wins,
-cancellations or a restart. The loop is long-only, cash-funded and limited to
-US stocks and ETFs. Stops can slip; these limits do not guarantee a maximum
-realized loss.
+(`--config PATH` overrides it). The take-profit is 1R: one entry-to-stop
+distance above the entry. The default `budget` is $10,000, with up to 9
+entries and 3% of budget ($300) in cumulative planned risk per New York
+session. Explicit `max_trades_per_day` and `max_daily_loss_usd` settings
+override those session limits.
+
+Each entry's planned risk cap is the lowest of 1% of budget, any explicit
+`max_loss_per_trade_usd`, and the daily risk limit divided by the entry
+limit. The loop rounds down to cents ($33.33 per entry at defaults).
+`risk_per_trade_pct` can lower the 1% ceiling. Shares are rounded down to
+whole shares, and cash, position limits, and qualified setups can still
+limit the number of orders. The session limits include reserved orders and
+are not reset by wins, cancellations or a restart in paper mode. The loop
+is long-only, cash-funded and limited to US stocks and ETFs. Stops can slip;
+these limits do not guarantee a maximum realized loss.
 
 Keep the journal at `trader/state/alpaca-paper.json` (or one stable `--state`
 path per dedicated account). The runner reconciles orders and positions before

@@ -110,6 +110,9 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(check.call_count, 1)
         self.assertEqual(len(self.runner.orders), 1)
         self.assertEqual(self.events[-1]["event"], "dry_run")
+        order = self.events[-1]
+        self.assertEqual(loop.number(order["target"]) - loop.number(order["limit_price"]),
+                         loop.number(order["limit_price"]) - loop.number(order["stop"]))
         self.assertFalse(self.state.exists())
         self.assertEqual(self.broker.submissions, [])
 
@@ -224,24 +227,45 @@ class PaperLoop(unittest.TestCase):
         self.assertFalse(any(e["event"] == "halt" for e in self.events))
 
     def test_default_trade_count_and_explicit_per_trade_dollar_limit(self):
-        self.runner = self.make_runner({"budget": 20000})
-        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA"):
+        self.runner = self.make_runner({"budget": 20000, "max_loss_per_trade_usd": 12})
+        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA", "AMD", "GOOG", "AMZN", "META", "INTC", "ORCL"):
             self.tick(symbol)
-        self.assertEqual(len(self.broker.submissions), 3)
+        self.assertEqual(len(self.broker.submissions), 9)
         self.assertTrue(all(o["plan"]["max_loss"] <= 50 for _, o in self.broker.submissions))
-        self.assertIn("your limit is 3 a day", " ".join(self.events[-1]["reasons"]))
+        self.assertTrue(all(o["plan"]["max_loss"] <= 12 for _, o in self.broker.submissions))
+        self.assertIn("your limit is 9 a day", " ".join(self.events[-1]["reasons"]))
+
+    def test_nine_entries_fit_with_default_budget_and_daily_risk(self):
+        self.runner = loop.Runner(self.broker, loop.Journal(self.state), {},
+                                  lambda: self.now, self.events.append, paper=True)
+        self.assertEqual(self.runner.cfg["max_daily_loss_usd"], 300)
+        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 33.33)
+        # Keep the breakout and risk per share, but use prices that fit nine cash-funded entries.
+        for bar in self.broker.feed.chart_data["bars"]:
+            for key in ("o", "h", "l", "c"):
+                bar[key] -= 280
+        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA", "AMD", "GOOG", "AMZN", "META", "INTC", "ORCL"):
+            self.tick(symbol)
+        self.assertEqual(len(self.broker.submissions), 9)
+        self.assertEqual([o["plan"]["max_loss"] for _, o in self.broker.submissions], [29.30] * 9)
+        self.assertLessEqual(sum(o["plan"]["max_loss"] for _, o in self.broker.submissions), 300)
+        self.assertIn("your limit is 9 a day", " ".join(self.events[-1]["reasons"]))
 
     def test_configured_limits_allow_higher_trade_risk_but_reserve_daily_risk(self):
         self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 110,
-                                        "max_trades_per_day": 5, "max_order_usd": 6000})
+                                        "max_trades_per_day": 1, "max_order_usd": 6000})
         self.tick()
+        self.now = BREAKOUT - dt.timedelta(minutes=1)
+        self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 70,
+                                        "max_trades_per_day": 5, "max_order_usd": 6000})
+        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 14)
         self.tick("AAPL")
         self.assertEqual(len(self.broker.submissions), 1)
         self.assertGreater(self.broker.submissions[0][1]["plan"]["max_loss"], 50)
         self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
 
     def test_configured_budget_covers_pending_and_filled_buys_together(self):
-        self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": "off"})
+        self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": "off", "max_trades_per_day": 3})
         self.tick()
         self.tick("AAPL")
         first_id, first = self.broker.submissions[0]
@@ -258,7 +282,7 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(self.events[-1]["event"], "blocked")
 
     def test_pending_reservations_do_not_reduce_required_cash_buffer(self):
-        self.runner = self.make_runner({"max_position_pct": 100})
+        self.runner = self.make_runner({"max_position_pct": 100, "max_trades_per_day": 3})
         account = dict(self.broker.account(), cash="6400", buying_power="6400")
         with patch.object(self.broker, "account", return_value=account):
             self.tick()
@@ -272,7 +296,7 @@ class PaperLoop(unittest.TestCase):
         self.assertIn("cash: leaves $573.12 cash, under your 10% buffer of $640", verdict["reasons"])
 
     def test_sizes_down_to_the_broker_cash_buffer_with_the_default_budget(self):
-        self.runner = self.make_runner({"max_position_pct": 100})
+        self.runner = self.make_runner({"max_position_pct": 100, "max_trades_per_day": 3})
         account = dict(self.broker.account(), cash="6400", buying_power="6400")
         with patch.object(self.broker, "account", return_value=account):
             self.tick()
@@ -280,16 +304,20 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual([order["qty"] for _, order in self.broker.submissions], ["8", "7"])
 
     def test_percent_cap_sizes_whole_shares_at_default_budget_and_configurable_rate(self):
-        self.runner = loop.Runner(self.broker, loop.Journal(self.state), {"max_order_usd": 10000},
+        self.runner = loop.Runner(self.broker, loop.Journal(self.state),
+                                  {"max_order_usd": 10000, "max_trades_per_day": 3},
                                   lambda: self.now, self.events.append, paper=True)
         self.tick()
         order = self.broker.submissions[0][1]
         self.assertEqual(self.runner.cfg["budget"], 10000)
         self.assertEqual(order["qty"], "17")
         self.assertEqual(order["plan"]["max_loss"], 99.62)
-        self.assertEqual(loop.config({"budget": 5000, "risk_per_trade_pct": 0.75})["max_loss_per_trade_usd"], 37.50)
-        self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 10)
-        self.assertEqual(loop.config({"max_loss_per_trade_usd": 125})["max_loss_per_trade_usd"], 100)
+        self.assertEqual(loop.config({"budget": 5000, "risk_per_trade_pct": 0.25})["max_loss_per_trade_usd"], 12.50)
+        self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 3.33)
+        self.assertEqual(loop.config({"max_daily_loss_usd": 1200, "max_loss_per_trade_usd": 125})[
+            "max_loss_per_trade_usd"], 100)
+        with self.assertRaisesRegex(loop.LoopError, "risk_per_trade_pct cannot exceed 1"):
+            loop.config({"risk_per_trade_pct": 1.01})
         for key in ("max_order_usd", "max_position_pct", "cash_buffer_pct", "min_reward_risk", "max_orders_per_day"):
             for bad in (0, None, float("nan")):
                 with self.assertRaises(loop.LoopError, msg="%s=%r" % (key, bad)):
@@ -366,6 +394,56 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(self.broker.closures, [])
         self.assertEqual(self.broker.submissions, [])
 
+    def test_slow_chart_stops_sweep_and_flattens_in_the_same_tick(self):
+        self.runner = self.make_runner({"no_entries_after": "15:59"})
+        threshold = CLOSE - dt.timedelta(minutes=10)
+        for symbols, chart_error in ((("TSLA", "AAPL"), None),
+                                     (("TSLA",), loop.LoopError("chart unavailable"))):
+            with self.subTest(symbols=symbols, chart_error=chart_error):
+                self.broker.holdings = [{"symbol": "MSFT", "qty": "2"}]
+
+                def slow_chart(*args):
+                    self.now = threshold
+                    if chart_error:
+                        raise chart_error
+                    return Broker.chart(self.broker, *args)
+
+                with (patch.object(self.runner, "reconcile", return_value={"positions": self.broker.holdings}),
+                      patch.object(self.broker, "chart", side_effect=slow_chart) as chart):
+                    self.tick(*symbols, at=threshold - dt.timedelta(seconds=1))
+                self.assertEqual([c.args[0] for c in chart.call_args_list], ["TSLA"])
+                self.assertEqual(self.broker.closures, [("MSFT", 2)])
+                self.assertEqual(self.broker.submissions, [])
+                self.assertEqual(self.runner.poll_by, threshold + dt.timedelta(seconds=15))
+                self.broker.closures.clear()
+                self.broker.orders.clear()
+
+    def test_interrupt_during_chart_at_close_leaves_protective_stop_working(self):
+        self.runner = self.make_runner({"no_entries_after": "15:59"})
+        self.tick()
+        client_id, order = self.broker.submissions[0]
+        row = self.broker.orders[client_id]
+        row.update(status="filled", filled_qty=row["qty"])
+        stop = {"id": "stop", "client_order_id": "stop-id", "type": "stop", "side": "sell", "symbol": "TSLA",
+                "qty": row["qty"], "filled_qty": "0", "status": "new", "stop_price": order["stop_loss_stop_price"]}
+        row["legs"] = [stop]
+        self.broker.orders[stop["client_order_id"]] = stop
+        self.broker.holdings = [{"symbol": "TSLA", "qty": row["qty"],
+                                 "cost_basis": str(loop.number(row["qty"]) * loop.number(row["limit_price"]))}]
+        threshold = CLOSE - dt.timedelta(minutes=10)
+
+        def interrupt(*args):
+            self.now = threshold
+            raise KeyboardInterrupt
+
+        with patch.object(self.broker, "chart", side_effect=interrupt) as chart:
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick("AAPL", at=threshold - dt.timedelta(seconds=1))
+        chart.assert_called_once()
+        self.assertEqual(self.broker.cancellations, [])
+        self.assertEqual(stop["status"], "new")
+        self.assertEqual(self.broker.closures, [])
+
     def test_eod_attempts_other_positions_after_a_close_rejection(self):
         self.broker.holdings = [{"symbol": symbol, "qty": "2"} for symbol in ("AAPL", "TSLA")]
         close = self.broker.close_position
@@ -440,11 +518,69 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(self.events[-1]["reason"], "incomplete opening range")
         self.assertEqual(self.broker.submissions, [])
 
+    def test_main_scans_before_entry_window_and_refreshes_on_next_session(self):
+        second_breakout = BREAKOUT + dt.timedelta(days=1)
+        times = iter((START, BREAKOUT, second_breakout))
+        self.now = next(times)
+
+        def sleep(seconds):
+            self.now = next(times, None)
+            if self.now is None:
+                raise KeyboardInterrupt
+
+        def market():
+            return {"timestamp": loop.wire_time(self.now), "is_open": True,
+                    "next_close": loop.wire_time(dt.datetime.combine(self.now.date(), CLOSE.time()))}
+
+        with (patch.object(loop, "Alpaca", return_value=self.broker),
+              patch.object(loop.entry, "utc_now", side_effect=lambda: self.now),
+              patch.object(loop, "emit", side_effect=self.events.append),
+              patch.object(loop.time, "sleep", side_effect=sleep),
+              patch.object(self.broker, "clock", side_effect=market),
+              patch.object(self.broker, "session_start", side_effect=lambda day: dt.datetime.combine(
+                  dt.date.fromisoformat(day), START.time())),
+              patch.object(self.broker, "chart", wraps=self.broker.chart) as chart,
+              patch.object(loop, "scan_symbols", side_effect=[["NVDA"], ["AAPL"]]) as scan):
+            self.assertEqual(loop.main(["--kill-file", str(self.kill)]), 130)
+        self.assertEqual([c.args[0] for c in scan.call_args_list], [START, second_breakout])
+        self.assertEqual([c.args[0] for c in chart.call_args_list], ["NVDA", "AAPL"])
+        self.assertEqual([e["symbols"] for e in self.events if e["event"] == "scanner_watchlist"],
+                         [["NVDA"], ["AAPL"]])
+
+    def test_scanner_failure_leaves_no_entries_until_next_session(self):
+        self.runner = self.make_runner(paper=False)
+        self.now = BREAKOUT
+        with (patch.object(loop, "scan_symbols", side_effect=loop.LoopError("daily scan timed out")) as scan,
+              patch.object(self.broker, "chart") as chart):
+            self.runner.tick(None)
+            self.runner.tick(None)
+        scan.assert_called_once()
+        chart.assert_not_called()
+        self.assertEqual(self.events[-1]["event"], "scanner_unavailable")
+
+    def test_caps_ranked_scanner_watchlist_but_not_explicit_symbols(self):
+        hits = ["A" + chr(ord("A") + i) for i in range(26)]
+        for cfg, override, expected in (({}, None, hits[:25]),
+                                        ({"scanner_watchlist_limit": 2}, None, hits[:2]),
+                                        ({"scanner_watchlist_limit": 2}, hits, hits)):
+            with self.subTest(cfg=cfg, override=override):
+                self.now = START
+                self.runner = self.make_runner(cfg, paper=False)
+                self.now = BREAKOUT
+                with (patch.object(loop, "scan_symbols", return_value=hits) as scan,
+                      patch.object(self.runner, "consider") as consider):
+                    consider.return_value = None
+                    self.runner.tick(override)
+                self.assertEqual(scan.call_count, int(override is None))
+                self.assertEqual([c.args[0] for c in consider.call_args_list], expected)
+
     def test_replay_requires_no_credentials(self):
         out = io.StringIO()
-        with patch.dict(os.environ, {}, clear=True), redirect_stdout(out), patch.object(loop, "build_opener") as opener:
+        with (patch.dict(os.environ, {}, clear=True), redirect_stdout(out),
+              patch.object(loop, "build_opener") as opener, patch.object(loop, "scan_symbols") as scan):
             self.assertEqual(loop.main(["--replay", str(FIXTURE)]), 0)
         opener.assert_not_called()
+        scan.assert_not_called()
         events = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(events[-1]["event"], "replay_complete")
         self.assertEqual(events[-1]["proposals"], 1)
@@ -463,6 +599,31 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(self.broker.submissions, [])
         self.tick()
         self.assertEqual(len(self.broker.submissions), 1)
+
+
+class DailyScanner(unittest.TestCase):
+    def test_uses_ranked_scanner_hits_without_forwarding_broker_credentials(self):
+        stdout = json.dumps({"counts": {"fetched": 2},
+                             "hits": [{"symbol": s} for s in ("NVDA", "AAPL", "NVDA")]})
+        keys = {"APCA_API_KEY_ID": "test-key", "APCA_API_SECRET_KEY": "test-secret"}
+        with (patch.dict(os.environ, keys),
+              patch.object(loop.subprocess, "run", return_value=loop.subprocess.CompletedProcess(
+                  [], 0, stdout, "")) as run):
+            self.assertEqual(loop.scan_symbols(START, 300), ["NVDA", "AAPL"])
+        self.assertEqual(run.call_args.args[0][2:], ["daily", "--now", "2026-10-19T13:30:00Z", "--no-write", "--json"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 300)
+        self.assertFalse(keys.keys() & run.call_args.kwargs["env"].keys())
+
+    def test_distinguishes_no_matches_from_unavailable_data(self):
+        for fetched in (1, 0):
+            stdout = json.dumps({"counts": {"fetched": fetched}, "hits": []})
+            with patch.object(loop.subprocess, "run", return_value=loop.subprocess.CompletedProcess(
+                    [], 1, stdout, "")):
+                if fetched:
+                    self.assertEqual(loop.scan_symbols(START, 300), [])
+                else:
+                    with self.assertRaisesRegex(loop.LoopError, "fetched no charts"):
+                        loop.scan_symbols(START, 300)
 
 
 class AlpacaAdapter(unittest.TestCase):
