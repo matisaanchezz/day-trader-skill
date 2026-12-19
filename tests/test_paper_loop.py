@@ -418,6 +418,32 @@ class PaperLoop(unittest.TestCase):
                 self.broker.closures.clear()
                 self.broker.orders.clear()
 
+    def test_interrupt_during_chart_at_close_leaves_protective_stop_working(self):
+        self.runner = self.make_runner({"no_entries_after": "15:59"})
+        self.tick()
+        client_id, order = self.broker.submissions[0]
+        row = self.broker.orders[client_id]
+        row.update(status="filled", filled_qty=row["qty"])
+        stop = {"id": "stop", "client_order_id": "stop-id", "type": "stop", "side": "sell", "symbol": "TSLA",
+                "qty": row["qty"], "filled_qty": "0", "status": "new", "stop_price": order["stop_loss_stop_price"]}
+        row["legs"] = [stop]
+        self.broker.orders[stop["client_order_id"]] = stop
+        self.broker.holdings = [{"symbol": "TSLA", "qty": row["qty"],
+                                 "cost_basis": str(loop.number(row["qty"]) * loop.number(row["limit_price"]))}]
+        threshold = CLOSE - dt.timedelta(minutes=10)
+
+        def interrupt(*args):
+            self.now = threshold
+            raise KeyboardInterrupt
+
+        with patch.object(self.broker, "chart", side_effect=interrupt) as chart:
+            with self.assertRaises(KeyboardInterrupt):
+                self.tick("AAPL", at=threshold - dt.timedelta(seconds=1))
+        chart.assert_called_once()
+        self.assertEqual(self.broker.cancellations, [])
+        self.assertEqual(stop["status"], "new")
+        self.assertEqual(self.broker.closures, [])
+
     def test_eod_attempts_other_positions_after_a_close_rejection(self):
         self.broker.holdings = [{"symbol": symbol, "qty": "2"} for symbol in ("AAPL", "TSLA")]
         close = self.broker.close_position

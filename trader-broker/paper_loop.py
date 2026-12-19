@@ -525,16 +525,18 @@ class Runner:
             raise LoopError("broker session open does not match ORB session")
         if now <= start:
             return
-        next_open = None
         try:
             for symbol in symbols:
                 if self.is_closing(market, self.clock()) or self.consider(symbol, day, start, portfolio):
                     break
-        finally:
+        except Exception:
             now = self.clock()
             if self.is_closing(market, now):
-                next_open = self.close_session(market, now, day)
-        return next_open
+                self.close_session(market, now, day)
+            raise
+        now = self.clock()
+        if self.is_closing(market, now):
+            return self.close_session(market, now, day)
 
     def consider(self, symbol, day, start, portfolio):
         client_id = "orb-paper-" + day + "-" + symbol
