@@ -394,6 +394,30 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(self.broker.closures, [])
         self.assertEqual(self.broker.submissions, [])
 
+    def test_slow_chart_stops_sweep_and_flattens_in_the_same_tick(self):
+        self.runner = self.make_runner({"no_entries_after": "15:59"})
+        threshold = CLOSE - dt.timedelta(minutes=10)
+        for symbols, chart_error in ((("TSLA", "AAPL"), None),
+                                     (("TSLA",), loop.LoopError("chart unavailable"))):
+            with self.subTest(symbols=symbols, chart_error=chart_error):
+                self.broker.holdings = [{"symbol": "MSFT", "qty": "2"}]
+
+                def slow_chart(*args):
+                    self.now = threshold
+                    if chart_error:
+                        raise chart_error
+                    return Broker.chart(self.broker, *args)
+
+                with (patch.object(self.runner, "reconcile", return_value={"positions": self.broker.holdings}),
+                      patch.object(self.broker, "chart", side_effect=slow_chart) as chart):
+                    self.tick(*symbols, at=threshold - dt.timedelta(seconds=1))
+                self.assertEqual([c.args[0] for c in chart.call_args_list], ["TSLA"])
+                self.assertEqual(self.broker.closures, [("MSFT", 2)])
+                self.assertEqual(self.broker.submissions, [])
+                self.assertEqual(self.runner.poll_by, threshold + dt.timedelta(seconds=15))
+                self.broker.closures.clear()
+                self.broker.orders.clear()
+
     def test_eod_attempts_other_positions_after_a_close_rejection(self):
         self.broker.holdings = [{"symbol": symbol, "qty": "2"} for symbol in ("AAPL", "TSLA")]
         close = self.broker.close_position

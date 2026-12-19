@@ -465,6 +465,11 @@ class Runner:
     def is_closing(self, market, stamp):
         return market["is_open"] is True and stamp >= self.eod_start(market)
 
+    def close_session(self, market, now, day):
+        self.poll_by = min(utc(market["next_close"]), now + dt.timedelta(seconds=15))
+        if (not self.paper or self.flatten(day)) and self.cfg["wait_for_open"]:
+            return utc(market["next_open"])
+
     def session_symbols(self, day, now):
         if self.scan_day != day:
             timeout = min(300, (self.poll_by - self.clock()).total_seconds())
@@ -495,10 +500,7 @@ class Runner:
             return self.poll_by if self.cfg["wait_for_open"] else None
         self.poll_by = self.eod_start(market)
         if self.is_closing(market, now):
-            self.poll_by = min(utc(market["next_close"]), now + dt.timedelta(seconds=15))
-            if (not self.paper or self.flatten(day)) and self.cfg["wait_for_open"]:
-                return utc(market["next_open"])
-            return
+            return self.close_session(market, now, day)
         window = risk.window_check(local, self.cfg)[0]
         killed = self.killed()
         if self.paper:
@@ -523,9 +525,16 @@ class Runner:
             raise LoopError("broker session open does not match ORB session")
         if now <= start:
             return
-        for symbol in symbols:
-            if self.consider(symbol, day, start, portfolio):
-                return
+        next_open = None
+        try:
+            for symbol in symbols:
+                if self.is_closing(market, self.clock()) or self.consider(symbol, day, start, portfolio):
+                    break
+        finally:
+            now = self.clock()
+            if self.is_closing(market, now):
+                next_open = self.close_session(market, now, day)
+        return next_open
 
     def consider(self, symbol, day, start, portfolio):
         client_id = "orb-paper-" + day + "-" + symbol
