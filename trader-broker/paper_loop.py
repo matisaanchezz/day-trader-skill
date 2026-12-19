@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
@@ -37,6 +38,7 @@ ACTIVE = {"accepted", "pending_new", "new", "partially_filled", "pending_cancel"
           "held", "accepted_for_bidding", "done_for_day", "stopped", "suspended", "calculated"}
 TERMINAL = {"filled", "canceled", "expired", "rejected"}
 WORKING_STOP = {"new", "partially_filled"}
+SCANNER = Path(__file__).resolve().parent.parent / "trader-scanner" / "scan.py"
 
 
 class LoopError(Exception):
@@ -71,25 +73,59 @@ def number(value):
     return n
 
 
+def scan_symbols(now, timeout):
+    env = {k: v for k, v in os.environ.items() if k not in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY")}
+    try:
+        result = subprocess.run([sys.executable, str(SCANNER), "daily", "--now", wire_time(now),
+                                 "--no-write", "--json"], capture_output=True, text=True, env=env,
+                                timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise LoopError("daily scan timed out") from None
+    except OSError:
+        raise LoopError("could not start the daily scanner") from None
+    if result.returncode not in (0, 1) or not result.stdout:
+        detail = result.stderr.strip()
+        raise LoopError(detail if detail.startswith("scan.py: ") else "daily scanner failed")
+    try:
+        doc = json.loads(result.stdout)
+        symbols = list(dict.fromkeys(h["symbol"] for h in doc["hits"]))
+        if not all(risk.TICKER.fullmatch(s) for s in symbols):
+            raise ValueError
+        if not doc["counts"]["fetched"]:
+            raise LoopError("daily scanner fetched no charts")
+    except (KeyError, TypeError, ValueError):
+        raise LoopError("invalid daily scanner output") from None
+    return symbols
+
+
 def config(raw):
     cfg = dict(risk.DEFAULTS, **raw)
     if cfg["paper"] is not True:
         raise LoopError("set paper to true; this runner cannot use a live account")
     cfg.update(budget=10000 if cfg["budget"] is None else cfg["budget"],
                risk_per_trade_pct=raw.get("risk_per_trade_pct", 1),
+               max_trades_per_day=raw.get("max_trades_per_day", 9),
+               scanner_watchlist_limit=raw.get("scanner_watchlist_limit", 25),
                eod_close_minutes=raw.get("eod_close_minutes", 10),
                wait_for_open=raw.get("wait_for_open", True))
-    for key in ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_daily_loss_usd", "max_trades_per_day"):
-        integer = key in ("max_trades_per_day", "eod_close_minutes")
+    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_trades_per_day", "scanner_watchlist_limit")
+    if "max_daily_loss_usd" in raw:
+        keys += ("max_daily_loss_usd",)
+    for key in keys:
+        integer = key in ("max_trades_per_day", "eod_close_minutes", "scanner_watchlist_limit")
         value = cfg[key]
         if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
                 or (integer and value != int(value))):
             raise LoopError(key + " must be a positive " + ("integer" if integer else "number"))
-    if cfg["risk_per_trade_pct"] > 100 or cfg["eod_close_minutes"] > 390:
-        raise LoopError("risk_per_trade_pct cannot exceed 100; eod_close_minutes cannot exceed 390")
+    if cfg["risk_per_trade_pct"] > 1 or cfg["eod_close_minutes"] > 390:
+        raise LoopError("risk_per_trade_pct cannot exceed 1; eod_close_minutes cannot exceed 390")
     if type(cfg["wait_for_open"]) is not bool:
         raise LoopError("wait_for_open must be a boolean")
-    cap = number(cfg["budget"]) * number(cfg["risk_per_trade_pct"]) / 100
+    budget = number(cfg["budget"])
+    daily_limit = number(raw["max_daily_loss_usd"]) if "max_daily_loss_usd" in raw else budget * 3 / 100
+    cfg["max_daily_loss_usd"] = float(daily_limit)
+    cap = min(budget * number(cfg["risk_per_trade_pct"]) / 100,
+              daily_limit / number(cfg["max_trades_per_day"]))
     if "max_loss_per_trade_usd" in raw:
         value = raw["max_loss_per_trade_usd"]
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -248,6 +284,8 @@ class Runner:
         self.seen = set()
         self.flat_day = None
         self.poll_by = None
+        self.scan_day = None
+        self.scan_watchlist = []
 
     def log(self, event, **fields):
         self.emit(dict(fields, event=event, at=wire_time(self.clock())))
@@ -427,6 +465,26 @@ class Runner:
     def is_closing(self, market, stamp):
         return market["is_open"] is True and stamp >= self.eod_start(market)
 
+    def close_session(self, market, now, day):
+        self.poll_by = min(utc(market["next_close"]), now + dt.timedelta(seconds=15))
+        if (not self.paper or self.flatten(day)) and self.cfg["wait_for_open"]:
+            return utc(market["next_open"])
+
+    def session_symbols(self, day, now):
+        if self.scan_day != day:
+            timeout = min(300, (self.poll_by - self.clock()).total_seconds())
+            if timeout <= 0:
+                return []
+            self.scan_day = day
+            self.scan_watchlist = []
+            try:
+                self.scan_watchlist = scan_symbols(now, timeout)[:int(self.cfg["scanner_watchlist_limit"])]
+            except LoopError as exc:
+                self.log("scanner_unavailable", date=day, reason=str(exc))
+            else:
+                self.log("scanner_watchlist", date=day, symbols=self.scan_watchlist)
+        return self.scan_watchlist
+
     def run_tick(self, symbols):
         self.poll_by = None
         market, now = self.market_clock()
@@ -442,10 +500,7 @@ class Runner:
             return self.poll_by if self.cfg["wait_for_open"] else None
         self.poll_by = self.eod_start(market)
         if self.is_closing(market, now):
-            self.poll_by = min(utc(market["next_close"]), now + dt.timedelta(seconds=15))
-            if (not self.paper or self.flatten(day)) and self.cfg["wait_for_open"]:
-                return utc(market["next_open"])
-            return
+            return self.close_session(market, now, day)
         window = risk.window_check(local, self.cfg)[0]
         killed = self.killed()
         if self.paper:
@@ -459,6 +514,10 @@ class Runner:
         if killed:
             self.log("halt", reason="kill switch is active")
             return
+        if symbols is None:
+            symbols = self.session_symbols(day, now)
+            if not symbols:
+                return
         if window:
             return
         start = self.broker.session_start(day)
@@ -466,9 +525,18 @@ class Runner:
             raise LoopError("broker session open does not match ORB session")
         if now <= start:
             return
-        for symbol in symbols:
-            if self.consider(symbol, day, start, portfolio):
-                return
+        try:
+            for symbol in symbols:
+                if self.is_closing(market, self.clock()) or self.consider(symbol, day, start, portfolio):
+                    break
+        except Exception:
+            now = self.clock()
+            if self.is_closing(market, now):
+                self.close_session(market, now, day)
+            raise
+        now = self.clock()
+        if self.is_closing(market, now):
+            return self.close_session(market, now, day)
 
     def consider(self, symbol, day, start, portfolio):
         client_id = "orb-paper-" + day + "-" + symbol
@@ -502,7 +570,7 @@ class Runner:
         cash = account["cash"]
         buffer = risk.cash_buffer(self.cfg, portfolio["gross_cash"], account["values"])
         try:
-            plan = exits.compute(trigger["price"], "or_mid", None, "r", Decimal(2),
+            plan = exits.compute(trigger["price"], "or_mid", None, "r", Decimal(1),
                                  opening["high"], opening["low"])
             plan = dict(plan, symbol=symbol, date=day, setup="orb", entry_time=trigger["time"])
             budget = self.cfg["budget"]
@@ -614,10 +682,8 @@ def run(args):
             runner.tick([feed.symbol])
         runner.log("replay_complete", symbol=feed.symbol, bars=len(ends), proposals=len(runner.orders))
         return
-    if not args.symbols:
-        raise LoopError("supply --symbols or --replay")
-    symbols = list(dict.fromkeys(s.upper() for s in args.symbols))
-    if not all(risk.TICKER.fullmatch(s) for s in symbols):
+    symbols = list(dict.fromkeys(s.upper() for s in args.symbols)) if args.symbols else None
+    if symbols is not None and not all(risk.TICKER.fullmatch(s) for s in symbols):
         raise LoopError("only US stock and ETF tickers are supported")
     broker = Alpaca(args.feed, args.paper)
 
@@ -654,7 +720,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--paper", action="store_true", help="submit paper orders; omitted means read-only dry run")
     mode.add_argument("--replay", type=Path, help="replay a saved Yahoo chart fixture without network or credentials")
-    parser.add_argument("--symbols", nargs="+", help="US stocks or ETFs to watch")
+    parser.add_argument("--symbols", nargs="+", help="US stocks or ETFs to watch instead of the daily scanner")
     parser.add_argument("--config", type=Path, help="budget config (default: trader/config.json if present)")
     parser.add_argument("--state", type=Path, default=Path("trader/state/alpaca-paper.json"))
     parser.add_argument("--kill-file", type=Path, default=Path("trader/state/alpaca-paper.kill"))
