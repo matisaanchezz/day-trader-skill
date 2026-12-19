@@ -57,6 +57,7 @@ FILING_TYPES = {
 TXN_TYPES = {"P": "purchase", "S": "sale", "S (partial)": "partial sale", "E": "exchange"}
 OWNERS = {"SP": "spouse", "JT": "joint", "DC": "dependent child", "": "self"}
 LATE_DAYS = 45
+DOC_ID_RE = re.compile(r"\d{1,12}")
 
 
 class PtrError(Exception):
@@ -111,6 +112,8 @@ def parse_index(xml_bytes, year):
     for m in root.iter("Member"):
         f = {c.tag: (c.text or "").strip() for c in m}
         doc = f.get("DocID", "")
+        if not DOC_ID_RE.fullmatch(doc):
+            continue
         kind = f.get("FilingType", "")
         y = int(f.get("Year") or year)
         url = (PTR_URL if kind == "P" else FD_URL) % (y, doc)
@@ -456,8 +459,13 @@ def _parser():
 
 
 def _fetch_and_read(doc_id, year, pdf_dir, filed=None):
+    if not DOC_ID_RE.fullmatch(doc_id or ""):
+        raise PtrError("bad doc id %r (expected only digits)" % doc_id)
     os.makedirs(pdf_dir, exist_ok=True)
     path = os.path.join(pdf_dir, "%s.pdf" % doc_id)
+    root = os.path.realpath(pdf_dir)
+    if os.path.dirname(os.path.realpath(path)) != root:
+        raise PtrError("doc %s resolves outside %s" % (doc_id, pdf_dir))
     if not os.path.isfile(path):
         data = download(PTR_URL % (year, doc_id))
         if not data.startswith(b"%PDF"):

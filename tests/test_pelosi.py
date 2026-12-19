@@ -5,12 +5,14 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from _load import FIX, load
 
 ptr = load("trader-pelosi", "ptr")
 DIR = os.path.join(FIX, "trader-pelosi")
 ZIP = os.path.join(DIR, "2026FD.zip")
+BAD_IDS = os.path.join(DIR, "bad-docid-FD.xml")
 
 
 def text(name):
@@ -101,6 +103,57 @@ class NewSinceLastCheck(unittest.TestCase):
             run(["new", "--offline", ZIP, "--state", state, "--today", "2026-10-13",
                  "--dry-run", "--portfolio", os.path.join(tmp, "none.json")])
             self.assertFalse(os.path.exists(state))
+
+
+class DocIdsStayInPdfDir(unittest.TestCase):
+    def test_index_drops_rows_whose_doc_id_is_not_digits(self):
+        rows = ptr.load_index(2026, offline=BAD_IDS)
+        self.assertEqual([r["doc_id"] for r in rows], ["20035999"])
+
+    def test_new_read_never_writes_outside_pdf_dir(self):
+        calls = []
+
+        def fake_download(url, timeout=60):
+            calls.append(url)
+            return b"%PDF-1.4 fake"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_dir = os.path.join(tmp, "state", "ptr-pdfs")
+            with mock.patch.object(ptr, "download", fake_download), \
+                    mock.patch.object(ptr, "pdf_to_text", return_value=None):
+                code, out, _ = run(["new", "--member", "pelosi", "--offline", BAD_IDS,
+                                    "--year", "2026", "--read", "--pdf-dir", pdf_dir,
+                                    "--state", os.path.join(tmp, "state", "pelosi.json"),
+                                    "--today", "2026-10-13",
+                                    "--portfolio", os.path.join(tmp, "none.json")])
+            self.assertEqual(code, 0)
+            self.assertEqual(calls, [ptr.PTR_URL % (2026, "20035999")])
+            self.assertEqual(os.listdir(pdf_dir), ["20035999.pdf"])
+            self.assertFalse(os.path.exists(os.path.join(tmp, "state", "x.pdf")))
+            self.assertNotIn("/tmp/x", out)
+
+    def test_fetch_rejects_traversal_and_absolute_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_dir = os.path.join(tmp, "ptr-pdfs")
+            with mock.patch.object(ptr, "download") as dl:
+                for bad in ("../x", "/tmp/x", "", "123/../../x", "1" * 13):
+                    with self.assertRaises(ptr.PtrError, msg=bad):
+                        ptr._fetch_and_read(bad, 2026, pdf_dir)
+                    code, _, err = run(["fetch", bad, "--year", "2026", "--pdf-dir", pdf_dir])
+                    self.assertEqual(code, 2, bad)
+                    self.assertIn("bad doc id", err)
+                dl.assert_not_called()
+            self.assertFalse(os.path.exists(os.path.join(tmp, "x.pdf")))
+
+    def test_symlinked_pdf_pointing_outside_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pdf_dir = os.path.join(tmp, "ptr-pdfs")
+            os.makedirs(pdf_dir)
+            outside = os.path.join(tmp, "secret.pdf")
+            open(outside, "wb").close()
+            os.symlink(outside, os.path.join(pdf_dir, "20035999.pdf"))
+            with self.assertRaises(ptr.PtrError):
+                ptr._fetch_and_read("20035999", 2026, pdf_dir)
 
 
 class ParseReport(unittest.TestCase):
