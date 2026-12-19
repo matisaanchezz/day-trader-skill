@@ -333,6 +333,53 @@ class Flow(unittest.TestCase):
         self.assertIn("BLOCKED by trader-risk: short: the broker holds 0 TSLA shares", text)
         self.assertEqual(run(self.args("approve", "--index", "1", "--reply", "yes", now=late))[0], 1)
 
+    def test_a_market_order_logs_the_risk_checks_max_loss(self):
+        prices = os.path.join(self.d, "prices.json")
+        with open(prices, "w") as fh:
+            json.dump({"as_of": "2026-10-19T14:15:00Z", "prices": {"TSLA": 364.50}}, fh)
+        with open(self.cfg) as fh:
+            cfg = json.load(fh)
+        cfg["min_reward_risk"] = 0.5
+        with open(self.cfg, "w") as fh:
+            json.dump(cfg, fh)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(check.main(["--orders", self.orders, "--config", self.cfg, "--portfolio", self.pf,
+                                         "--prices", prices, "--state", self.state, "--now", NOW,
+                                         "--out", self.risk]), 0)
+        with open(self.risk) as fh:
+            rv = json.load(fh)["results"][0]
+        self.assertEqual((rv["verdict"], rv["max_loss"]), ("PASS", 49.44))
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertEqual(code, 0)
+        self.assertIn("max loss about $49.44 if the stop fills at 358.32", text)
+        self.assertNotIn("max loss about $46.88", text)
+        code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes buy 8 TSLA, max loss 46.88"))
+        self.assertEqual(code, 1)
+        self.assertFalse(os.path.exists(self.state))
+        code, _, _ = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        self.assertEqual(code, 0)
+        run(self.args("result", "--index", "1", "--status", "placed", now="2026-10-19 10:16"))
+        appr, plc = self.state_doc()["orders"]
+        self.assertEqual((appr["max_loss"], plc["max_loss"]), (49.44, 49.44))
+        res = check.check([], {"budget": 5000}, state=self.state_doc(), now=check.parse_now("2026-10-19 10:30"))
+        self.assertEqual(res["today"]["loss_at_risk"], 49.44)
+
+    def test_a_bad_max_loss_in_the_risk_check_is_not_ready(self):
+        self.run_risk()
+        with open(self.risk) as fh:
+            doc = json.load(fh)
+        for bad in (-1, float("nan"), float("inf"), "lots", True):
+            doc["results"][0]["max_loss"] = bad
+            with open(self.risk, "w") as fh:
+                json.dump(doc, fh)
+            code, text, _ = run(self.args("show", "--index", "1"))
+            self.assertEqual(code, 1, bad)
+            self.assertIn("not a valid amount", text)
+            code, _, err = run(self.args("approve", "--index", "1", "--reply", "yes"))
+            self.assertEqual(code, 1, bad)
+            self.assertIn("not a valid amount", err)
+        self.assertFalse(os.path.exists(self.state))
+
     def test_an_edited_order_is_not_ready(self):
         self.run_risk()
         with open(self.orders) as fh:
