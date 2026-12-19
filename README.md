@@ -169,7 +169,10 @@ selling or leverage unless you turn them on.
 **Standalone Alpaca paper loop.** `trader-broker/paper_loop.py` replays
 fixtures or watches Alpaca market data in dry-run mode. Only an explicit
 `--paper` submits orders without per-order prompts, and only to Alpaca's
-paper endpoint. See [paper loop setup and safety](trader-broker/SKILL.md#standalone-alpaca-paper-loop).
+paper endpoint. The loop selects candidates with the daily scanner unless
+you pass `--symbols`, targets 1R, and defaults to up to 9 entries per New York
+session subject to the 1% per-trade risk cap and $150 cumulative planned-risk
+limit. See [paper loop setup and safety](trader-broker/SKILL.md#standalone-alpaca-paper-loop).
 
 **Paper first.** `"paper": true` is the default in `config.example.json`, and
 Alpaca's MCP server defaults to its paper account. Keys live in environment
