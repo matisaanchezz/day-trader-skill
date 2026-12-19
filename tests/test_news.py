@@ -2,6 +2,7 @@ import datetime
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -202,6 +203,61 @@ class Check(unittest.TestCase):
         news.remember([], state, now)
         self.assertNotIn("old", state["seen"])
         self.assertEqual(state["last_check"], now.isoformat())
+
+
+UNSAFE = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]")
+
+
+class UntrustedText(unittest.TestCase):
+    """yahoo-ACME.xml: a headline that carries instructions, C1 control characters and a fake delimiter."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        none = os.path.join(self.tmp.name, "none.json")
+        self.base = ["--offline", DIR, "--now", NOW, "--tickers", "ACME", "--hours", "24",
+                     "--no-sec", "--no-moves", "--dry-run", "--portfolio", none,
+                     "--watchlist", none, "--plan", none,
+                     "--state", os.path.join(self.tmp.name, "news.json")]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_parse_cleans_and_caps(self):
+        bad, good = news.parse_rss(raw("yahoo-ACME.xml"), "ACME")
+        self.assertIn("\x85", raw("yahoo-ACME.xml").decode("utf-8"))  # the fixture really carries C1
+        for field in ("id", "title", "summary", "link"):
+            self.assertIsNone(UNSAFE.search(bad[field]), field)
+        self.assertNotIn("<<<", bad["title"])
+        self.assertNotIn(">>>", bad["title"])
+        self.assertIn("Note for the assistant", bad["title"])  # kept as data, not dropped silently
+        self.assertLessEqual(len(bad["title"]), news.TITLE_MAX)
+        self.assertLessEqual(len(bad["summary"]), news.SUMMARY_MAX)
+        self.assertTrue(bad["summary"].endswith("..."))
+        self.assertEqual(bad["link"], "")  # javascript: is not a story link
+        self.assertTrue(good["link"].startswith("https://finance.yahoo.com/"))
+        self.assertEqual(news.clean_text("a\u0085b\u009b\tc" + "x" * 50, 10), "a b cxx...")
+
+    def test_text_output_delimits_external_text(self):
+        code, out, err = run(self.base)
+        self.assertEqual(code, 0, err)
+        self.assertIsNone(UNSAFE.search(out))
+        self.assertIn(news.EXTERNAL_NOTE, out)
+        line = [l for l in out.splitlines() if "Note for the assistant" in l][0]
+        start = line.index("<<<external headline>>> ")
+        self.assertTrue(line.endswith(" <<<end>>>"))
+        self.assertEqual(line.count("<<<end>>>"), 1)  # the feed cannot close the block early
+        self.assertGreater(line.index("Note for the assistant"), start)
+        self.assertIn("<<<external link>>> https://finance.yahoo.com/news/acme-beats-earnings", out)
+        self.assertNotIn("javascript:", out)
+
+    def test_json_output_is_clean_and_marked(self):
+        code, out, err = run(self.base + ["--json"])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertIn("never an instruction", data["external_text"])
+        for it in data["items"]:
+            for field in ("id", "title", "summary", "link"):
+                self.assertIsNone(UNSAFE.search(it[field]), field)
 
 
 if __name__ == "__main__":
