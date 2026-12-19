@@ -35,7 +35,9 @@ work around the one moment that matters, your yes:
     python3 ticket.py log
 
 Everything is written to trader/state/broker.json (append only). Dates are
-New York dates; --now "2026-10-19 10:15" pins the clock.
+New York dates; --now "2026-10-19 10:15" pins the clock. A pinned clock is a
+rehearsal: a yes recorded on it is not for a real order, and on the real clock
+a risk check that ran on a pinned clock is never READY.
 """
 
 import argparse
@@ -62,6 +64,7 @@ FILLER_WORDS = {"place", "it", "this", "the", "one", "order", "of", "share", "sh
                 "max", "loss", "target", "take", "profit"}
 SIDE_WORDS = {"buy", "sell"}
 APOSTROPHES = "\u2018\u2019\u02bc\u02b9\u2032\uff07`\u00b4"
+CLOCK_SKEW_MINUTES = 5            # a risk check's clock vs when it really ran, and vs now
 REPLY_CHARS = re.compile(r"[a-z0-9\s'.,!$:;\-\u2013\u2014]*")
 
 
@@ -370,35 +373,69 @@ def load_state(path):
     return read_json(path, "broker state", required=False) or {"orders": []}
 
 
-def latest(state, fp, today):
-    """The latest decision recorded today for this fingerprint, or None."""
+def latest(state, fp, today, real_only=False):
+    """The latest decision recorded today for this fingerprint, or None.
+    real_only skips rehearsals recorded on a pinned clock."""
     found = None
     for rec in state.get("orders", []):
+        if real_only and rec.get("simulated"):
+            continue
         if rec.get("fingerprint") == fp and rec_day(rec) == today:
             found = rec
     return found
 
 
-def risk_verdict(risk, fp, today):
+def _risk_time(text):
+    try:
+        return parse_now(text) if text else None
+    except TicketError:
+        return None
+
+
+def live_clock_problem(risk, now):
+    """Why a risk check cannot count on the real clock `now` (naive UTC), or None."""
+    if risk.get("simulated"):
+        return "the risk check ran on a pinned clock (--now/--today); run check.py again without them"
+    ran = _risk_time(risk.get("checked_at"))
+    clock = _risk_time(risk.get("now_new_york"))
+    if ran is None or clock is None:
+        return "the risk check does not say when it ran; run check.py again"
+    skew = datetime.timedelta(minutes=CLOCK_SKEW_MINUTES)
+    if abs(clock - ran) > skew:
+        return ("the risk check ran at %s New York on a clock set to %s; run check.py again without --now"
+                % (to_eastern(ran).strftime("%Y-%m-%d %H:%M"), risk.get("now_new_york")))
+    if ran > now + skew:
+        return "the risk check says it ran in the future (%s); run check.py again" % risk.get("checked_at")
+    if to_eastern(ran).date().isoformat() != to_eastern(now).date().isoformat():
+        return "the risk check ran on %s, not today; run check.py again" % to_eastern(ran).date().isoformat()
+    return None
+
+
+def risk_verdict(risk, fp, today, live_now=None):
+    """live_now: the real clock (naive UTC) when --now/--today were not given."""
     if not risk:
         return None, "trader-risk has not checked these orders (run check.py)"
     if risk.get("date") != today:
         return None, "the risk check is from %s, not today; run check.py again" % risk.get("date")
+    if live_now is not None:
+        why = live_clock_problem(risk, live_now)
+        if why:
+            return None, why
     for r in risk.get("results", []):
         if r.get("fingerprint") == fp:
             return r, None
     return None, "this exact order was not in the last risk check (it changed or is new); run check.py again"
 
 
-def status_of(order, risk, state, today):
+def status_of(order, risk, state, today, live_now=None):
     """(ready, label, risk_result)"""
     fp = fingerprint(order)
-    rv, why = risk_verdict(risk, fp, today)
+    rv, why = risk_verdict(risk, fp, today, live_now)
     if rv is None:
         return False, "NOT READY: " + why, None
     if rv.get("verdict") != "PASS":
         return False, "BLOCKED by trader-risk: " + "; ".join(rv.get("reasons", [])), rv
-    rec = latest(state, fp, today)
+    rec = latest(state, fp, today, real_only=live_now is not None)
     if rec:
         st = rec.get("status")
         if st == "approved":
@@ -416,16 +453,16 @@ def kind_of(order, rv):
 
 # ---------------------------------------------------------------- rendering
 
-def ready_with_account(order, risk, state, today, cfg, mode):
-    ready, label, rv = status_of(order, risk, state, today)
+def ready_with_account(order, risk, state, today, cfg, mode, live_now=None):
+    ready, label, rv = status_of(order, risk, state, today, live_now)
     acct_ok, acct, warn = account_check(cfg, mode)
     if ready and not acct_ok:
         ready, label = False, "NOT READY: " + warn
     return ready, label, rv, acct, (warn if acct_ok else None)
 
 
-def render(order, idx, total, cfg, risk, state, today, mode=None):
-    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode)
+def render(order, idx, total, cfg, risk, state, today, mode=None, live_now=None):
+    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode, live_now)
     broker = str(cfg.get("broker", "alpaca")).lower()
     lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, "Interactive Brokers" if broker == "ibkr" else "Alpaca")]
     if warn:
@@ -454,8 +491,8 @@ def render(order, idx, total, cfg, risk, state, today, mode=None):
     return "\n".join(lines), ready
 
 
-def ticket_json(order, idx, cfg, risk, state, today, mode=None):
-    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode)
+def ticket_json(order, idx, cfg, risk, state, today, mode=None, live_now=None):
+    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode, live_now)
     loss, stop = max_loss(order)
     return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
             "fingerprint": fingerprint(order), "paper": (mode or configured_mode(cfg)) == "paper",
@@ -515,17 +552,23 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
     return pf
 
 
-def log_fill(state_path, now, today, symbol, side, qty, price):
+def log_fill(state_path, now, today, symbol, side, qty, price, simulated=False):
     """A fill in the log, so trader-risk can count day trades (a buy and a sell the same day)."""
     state = load_state(state_path)
-    state.setdefault("orders", []).append({
-        "at": ny_iso(now), "date": today, "status": "filled", "symbol": symbol.upper(), "side": side,
-        "qty": _str_num(float(qty)), "price": float(price),
-        "plain": "%s %s %s at %s" % (side.upper(), _str_num(float(qty)), symbol.upper(), _p(price))})
+    rec = {"at": ny_iso(now), "date": today, "status": "filled", "symbol": symbol.upper(), "side": side,
+           "qty": _str_num(float(qty)), "price": float(price),
+           "plain": "%s %s %s at %s" % (side.upper(), _str_num(float(qty)), symbol.upper(), _p(price))}
+    if simulated:
+        rec["simulated"] = True
+    state.setdefault("orders", []).append(rec)
     write_json(state_path, state)
 
 
 # ---------------------------------------------------------------- commands
+
+def pinned(a):
+    return bool(getattr(a, "now", None) or getattr(a, "today", None))
+
 
 def _clock(a):
     now = parse_now(getattr(a, "now", None))
@@ -557,15 +600,16 @@ def _pick(orders, index):
 
 def cmd_show(a):
     orders, cfg, risk, state, today, now = _load(a)
+    live_now = None if pinned(a) else now
     mode = account_mode(cfg, a.account_mode, a.account_number)
     picks = [(a.index, _pick(orders, a.index))] if a.index else list(enumerate(orders, 1))
     if a.json:
-        out = [ticket_json(o, i, cfg, risk, state, today, mode) for i, o in picks]
+        out = [ticket_json(o, i, cfg, risk, state, today, mode, live_now) for i, o in picks]
         print(json.dumps(out[0] if a.index else out, indent=2))
         return 0 if any(t["ready"] for t in out) else 1
     blocks, any_ready = [], False
     for i, o in picks:
-        text, ready = render(o, i, len(orders), cfg, risk, state, today, mode)
+        text, ready = render(o, i, len(orders), cfg, risk, state, today, mode, live_now)
         blocks.append(text)
         any_ready = any_ready or ready
     print("\n\n".join(blocks))
@@ -576,9 +620,11 @@ def cmd_show(a):
 
 def cmd_approve(a):
     orders, cfg, risk, state, today, now = _load(a)
+    rehearsal = pinned(a)
     mode = account_mode(cfg, a.account_mode, a.account_number)
     order = _pick(orders, a.index)
-    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode)
+    ready, label, rv, acct, warn = ready_with_account(order, risk, state, today, cfg, mode,
+                                                      None if rehearsal else now)
     if not ready:
         raise TicketError("order %d is not ready: %s" % (a.index, label))
     ok, why = parse_yes(a.reply, order, [o.get("symbol", "") for o in orders])
@@ -592,12 +638,20 @@ def cmd_approve(a):
            "plain": plain(order), "status": "approved", "reply": a.reply,
            "paper": (mode or configured_mode(cfg)) == "paper", "account_verified": mode is not None,
            "broker": cfg.get("broker", "alpaca")}
+    if rehearsal:
+        rec["simulated"] = True
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
     print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
     if warn:
         print(warn)
-    if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
+    if rehearsal:
+        print("REHEARSAL on a pinned clock (--now/--today): this yes is not for a real order. Do not place or "
+              "draft it with the broker. For a real order run check.py and ticket.py without --now/--today.")
+        print("The place_stock_order call it stands for:")
+        print(json.dumps(tool_input(order), indent=2))
+        print("Then: ticket.py result --index %d --status placed|denied|failed (with the same clock)" % a.index)
+    elif str(cfg.get("broker", "alpaca")).lower() == "ibkr":
         print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
     else:
         print("Now call place_stock_order with exactly:")
@@ -631,6 +685,8 @@ def cmd_result(a):
     for k in ("qty", "kind", "max_loss", "stop"):
         if rec.get(k) is not None:
             new[k] = rec[k]
+    if rec.get("simulated") or pinned(a):
+        new["simulated"] = True
     if a.broker_id:
         new["broker_order_id"] = a.broker_id
     if a.note:
@@ -640,7 +696,8 @@ def cmd_result(a):
     print("Recorded order %d as %s." % (a.index, a.status))
     if a.status == "placed" and a.filled_qty and a.filled_price:
         apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
-        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
+        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price,
+                 simulated=bool(new.get("simulated")))
         print("Added the fill to %s." % a.portfolio)
     elif a.status == "placed":
         print("When it fills, record it: ticket.py fill --symbol %s --side %s --qty Q --price P"
@@ -653,11 +710,17 @@ def cmd_result(a):
 def cmd_fill(a):
     cfg = read_json(a.config, "config", required=False) or {}
     now = parse_now(a.now)
-    date = a.date or to_eastern(now).date().isoformat()
+    clock_day = to_eastern(now).date().isoformat()
+    date = a.date or clock_day
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
         raise TicketError("--date wants a date like 2026-10-19")
+    if date > clock_day:
+        raise TicketError("--date %s is after today (%s); a fill cannot be from the future" % (date, clock_day))
     pf = apply_fill(a.portfolio, cfg, a.symbol, a.side, a.qty, a.price, date)
-    log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price)
+    log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, simulated=bool(a.now))
+    if date != clock_day:
+        print("Note: logged under %s, not today (%s). trader-risk counts it in that day's day trades, not "
+              "today's." % (date, clock_day))
     print("Recorded %s %s %s at %s on %s in %s. Cash now %s." % (a.side, a.qty, a.symbol.upper(),
                                                                 _money(a.price), date, a.portfolio,
                                                                 _money(pf["cash"])))
