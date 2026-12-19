@@ -35,6 +35,10 @@ python3 "${CLAUDE_SKILL_DIR}/check.py" --no-write                # look without 
 python3 "${CLAUDE_SKILL_DIR}/check.py" --now "2026-10-19 10:15"  # pin the clock (New York time)
 ```
 
+`--now` and `--today` are for replays and tests. A check on a pinned clock is
+recorded with `"simulated": true`, and trader-broker never treats it as READY
+on the real clock. Before a real order, run `check.py` without them.
+
 ## What it reads and writes
 
 | file | what |
