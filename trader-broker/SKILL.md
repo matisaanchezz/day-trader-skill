@@ -164,19 +164,20 @@ only if your Alpaca plan provides real-time SIP data. The loop polls closed
 The loop reuses the opening-range breakout, midpoint stop, bracket
 sizer and `trader-risk` gate. It reads `trader/config.json` when present
 (`--config PATH` overrides it). The take-profit is 1R: one entry-to-stop
-distance above the entry. Its default `budget` is $10,000 and
-`risk_per_trade_pct` is 1: up to $100 of planned loss per entry at the stop.
-Shares are rounded down from the risk cap divided by the entry-to-stop
-distance, and other constraints can reduce or block the order.
-`risk_per_trade_pct` and `max_loss_per_trade_usd` can lower, but not raise,
-the 1% cap. The defaults are up to 9 entries and $150 of cumulative planned
-risk per New York session. The independent risk limit can block entries
-before all 9 slots are used. Both limits include reserved orders and are not
-reset by wins, cancellations or a restart in paper mode. An explicit
-`max_trades_per_day` or `max_daily_loss_usd` in the config overrides the
-corresponding default. The loop is long-only, cash-funded and limited to
-US stocks and ETFs. Stops can slip; these limits do not guarantee a maximum
-realized loss.
+distance above the entry. The default `budget` is $10,000, with up to 9
+entries and 3% of budget ($300) in cumulative planned risk per New York
+session. Explicit `max_trades_per_day` and `max_daily_loss_usd` settings
+override those session limits.
+
+Each entry's planned risk cap is the lowest of 1% of budget, any explicit
+`max_loss_per_trade_usd`, and the daily risk limit divided by the entry
+limit. The loop rounds down to cents ($33.33 per entry at defaults).
+`risk_per_trade_pct` can lower the 1% ceiling. Shares are rounded down to
+whole shares, and cash, position limits, and qualified setups can still
+limit the number of orders. The session limits include reserved orders and
+are not reset by wins, cancellations or a restart in paper mode. The loop
+is long-only, cash-funded and limited to US stocks and ETFs. Stops can slip;
+these limits do not guarantee a maximum realized loss.
 
 Keep the journal at `trader/state/alpaca-paper.json` (or one stable `--state`
 path per dedicated account). The runner reconciles orders and positions before

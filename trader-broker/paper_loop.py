@@ -107,7 +107,10 @@ def config(raw):
                max_trades_per_day=raw.get("max_trades_per_day", 9),
                eod_close_minutes=raw.get("eod_close_minutes", 10),
                wait_for_open=raw.get("wait_for_open", True))
-    for key in ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_daily_loss_usd", "max_trades_per_day"):
+    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_trades_per_day")
+    if "max_daily_loss_usd" in raw:
+        keys += ("max_daily_loss_usd",)
+    for key in keys:
         integer = key in ("max_trades_per_day", "eod_close_minutes")
         value = cfg[key]
         if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
@@ -117,7 +120,11 @@ def config(raw):
         raise LoopError("risk_per_trade_pct cannot exceed 1; eod_close_minutes cannot exceed 390")
     if type(cfg["wait_for_open"]) is not bool:
         raise LoopError("wait_for_open must be a boolean")
-    cap = number(cfg["budget"]) * number(cfg["risk_per_trade_pct"]) / 100
+    budget = number(cfg["budget"])
+    daily_limit = number(raw["max_daily_loss_usd"]) if "max_daily_loss_usd" in raw else budget * 3 / 100
+    cfg["max_daily_loss_usd"] = float(daily_limit)
+    cap = min(budget * number(cfg["risk_per_trade_pct"]) / 100,
+              daily_limit / number(cfg["max_trades_per_day"]))
     if "max_loss_per_trade_usd" in raw:
         value = raw["max_loss_per_trade_usd"]
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
