@@ -173,8 +173,8 @@ cap entries, and `max_daily_loss_usd` overrides the session risk limit.
 
 Each entry's planned risk cap is 1% of budget ($100 at defaults), rounded
 down to cents. `risk_per_trade_pct` and `max_loss_per_trade_usd` can lower
-this cap; the daily risk limit is checked separately. Shares are rounded down to
-whole shares, and cash, position limits, and qualified setups can still
+this cap. The loop also sizes down to the remaining daily planned risk.
+Shares are rounded down to whole shares, and cash, position limits, and qualified setups can still
 limit the number of orders. The session limits include reserved orders and
 are not reset by wins, cancellations or a restart in paper mode. The loop
 is long-only, cash-funded and limited to US stocks and ETFs. Stops can slip;

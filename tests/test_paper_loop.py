@@ -279,6 +279,16 @@ class PaperLoop(unittest.TestCase):
         self.assertGreater(self.broker.submissions[0][1]["plan"]["max_loss"], 50)
         self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
 
+    def test_sizes_to_remaining_daily_risk(self):
+        self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 75})
+        self.tick()
+        self.tick("AAPL")
+        self.assertEqual([order["qty"] for _, order in self.broker.submissions], ["10", "2"], self.events[-1])
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [58.60, 11.72])
+        self.tick("MSFT")
+        self.assertEqual(len(self.broker.submissions), 2)
+        self.assertIn("daily loss: not enough planned risk for one share", self.events[-1]["reasons"])
+
     def test_configured_budget_covers_pending_and_filled_buys_together(self):
         self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": "off", "max_trades_per_day": 3})
         self.tick()

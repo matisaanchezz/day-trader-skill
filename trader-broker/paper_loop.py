@@ -565,6 +565,16 @@ class Runner:
                 or not 0 <= (now - bar_end).total_seconds() < step):
             self.log("skip", symbol=symbol, reason="stale breakout")
             return
+        state = self.risk_state()
+        used = sum(number(rec["max_loss"]) for rec in risk.placed_today(state, day))
+        remaining = number(self.cfg["max_daily_loss_usd"]) - used
+        remaining = remaining.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        if remaining <= 0:
+            self.log("blocked", symbol=symbol, reasons=["daily loss: no planned risk remaining"])
+            return
+        sizing_cfg = self.cfg
+        if remaining < number(self.cfg["max_loss_per_trade_usd"]):
+            sizing_cfg = dict(self.cfg, max_loss_per_trade_usd=float(remaining))
         prices = {p["symbol"]: float(number(p["current_price"])) for p in portfolio["positions"]}
         account, _ = risk.account(self.cfg, portfolio, prices)
         cash = account["cash"]
@@ -576,17 +586,20 @@ class Runner:
             budget = self.cfg["budget"]
             budget_buffer = round(budget * (risk.limit(self.cfg, "cash_buffer_pct") or 0) / 100, 2)
             spendable_cash = min(cash - buffer, budget - budget_buffer - portfolio["allocated"])
-            sized = size.size_trade(plan, self.cfg, budget=budget,
+            sized = size.size_trade(plan, sizing_cfg, budget=budget,
                                     limit=plan["entry"], today=day, spendable_cash=spendable_cash)
         except (size.SizeError, exits.PlanError) as exc:
             self.log("blocked", symbol=symbol, reason=str(exc))
             return
         order = size.bracket_order(sized)
         if order is None:
-            self.log("blocked", symbol=symbol, reason=sized["refusal"])
+            if sizing_cfg is not self.cfg and sized["qty"] == 0 and sized["bound_by"] == "max loss":
+                self.log("blocked", symbol=symbol, reasons=["daily loss: not enough planned risk for one share"])
+            else:
+                self.log("blocked", symbol=symbol, reason=sized["refusal"])
             return
         order.update(time_in_force="gtc", client_order_id=client_id)
-        verdict = risk.check([order], self.cfg, portfolio=portfolio, prices=prices, state=self.risk_state(),
+        verdict = risk.check([order], self.cfg, portfolio=portfolio, prices=prices, state=state,
                              now=self.clock(), cash_buffer_base=portfolio["gross_cash"])["results"][0]
         if verdict["verdict"] != "PASS":
             self.log("blocked", symbol=symbol, reasons=verdict["reasons"])
