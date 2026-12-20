@@ -411,6 +411,18 @@ class Runner:
                             if rec["date"] != day:
                                 pnl = min(pnl, Decimal(0))
                     changes["realized_pnl"] = str(pnl)
+            elif exit_fills and 0 < sold <= filled:
+                risk_per_share = number(rec["max_loss"]) / qty
+                costs = fill_notional(parent, filled)
+                entry_price = costs / filled if costs is not None else number(rec["limit_price"])
+                realized_loss = Decimal(0)
+                for order, exit_qty in exit_fills:
+                    proceeds = fill_notional(order, exit_qty)
+                    realized_loss += (entry_price * exit_qty - proceeds if proceeds is not None
+                                      else risk_per_share * exit_qty)
+                pending = qty - filled if status in ACTIVE else Decimal(0)
+                exposure = max(realized_loss, Decimal(0)) + risk_per_share * (remaining + pending)
+                changes["open_risk"] = str(max(number(rec["max_loss"]), exposure))
             if any(rec.get(key) != value for key, value in changes.items()):
                 rec.update(changes)
                 self.journal.save()
@@ -494,12 +506,12 @@ class Runner:
                 if rec["date"] == day:
                     planned += number(rec["max_loss"])
             elif not rec.get("settled"):
-                planned += number(rec["max_loss"])
+                planned += number(rec.get("open_risk", rec["max_loss"]))
             elif rec.get("closed_on", rec["date"]) == day:
                 if "realized_pnl" in rec:
                     realized += number(rec["realized_pnl"])
                 else:
-                    planned += number(rec["max_loss"])
+                    planned += number(rec.get("open_risk", rec["max_loss"]))
         return planned + max(-realized, Decimal(0))
 
     def tick(self, symbols):

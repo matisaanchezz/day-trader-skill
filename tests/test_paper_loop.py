@@ -348,6 +348,22 @@ class PaperLoop(unittest.TestCase):
         self.assertNotIn("realized_pnl", self.runner.orders[client_id])
         self.assertIn("daily loss: no planned risk remaining", self.events[-1]["reasons"])
 
+    def test_partial_stop_slippage_increases_daily_risk(self):
+        self.use_full_risk_fixture()
+        self.tick("TSLA")
+        client_id, order = self.broker.submissions[0]
+        parent = self.broker.orders[client_id]
+        parent.update(status="filled", filled_qty="20", filled_avg_price=order["limit_price"],
+                      legs=[{"id": "stop", "symbol": "TSLA", "side": "sell", "type": "stop",
+                             "status": "partially_filled", "stop_price": order["stop_loss_stop_price"],
+                             "qty": "20", "filled_qty": "10", "filled_avg_price": "68.32"}])
+        self.broker.holdings = [{"symbol": "TSLA", "qty": "10", "current_price": "78.32", "cost_basis": "833.20"}]
+        self.tick("AAPL")
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100, 100])
+        self.assertEqual(self.runner.daily_risk_used(BREAKOUT.date().isoformat()), 300)
+        self.tick("MSFT")
+        self.assertEqual(len(self.broker.submissions), 2)
+
     def test_configured_budget_covers_pending_and_filled_buys_together(self):
         self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": "off", "max_trades_per_day": 3})
         self.tick()
