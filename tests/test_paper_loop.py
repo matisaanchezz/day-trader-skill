@@ -322,6 +322,12 @@ class PaperLoop(unittest.TestCase):
                                            "2026-10-19", "5m", loop.config({}))
         self.assertEqual(stats, {"samples": 1, "expectancy_r": 1.0, "win_rate": 1.0})
 
+    def test_timemachine_looks_back_to_new_york_open_across_fall_dst(self):
+        start = dt.datetime(2026, 11, 30, 14, 30)
+        with patch.object(self.broker, "chart", return_value={"symbol": "TSLA", "bars": []}) as chart:
+            self.runner.score_signal("TSLA", "2026-11-30", start)
+        chart.assert_called_once_with("TSLA", dt.datetime(2026, 10, 1, 13, 30), start, "5m")
+
     def test_configured_limits_allow_higher_trade_risk_but_reserve_daily_risk(self):
         self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 110,
                                         "max_trades_per_day": 1, "max_order_usd": 6000})

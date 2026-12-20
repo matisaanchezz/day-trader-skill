@@ -693,7 +693,8 @@ class Runner:
         if symbol in self.scores:
             return self.scores[symbol]
         try:
-            chart = self.broker.chart(symbol, start - dt.timedelta(days=HISTORY_DAYS), start, self.interval)
+            history_start = entry.eastern_to_utc(entry.to_eastern(start) - dt.timedelta(days=HISTORY_DAYS))
+            chart = self.broker.chart(symbol, history_start, start, self.interval)
             stats = historical_expectancy(chart, day, self.interval, self.cfg)
         except (LoopError, entry.EntryError, KeyError, TypeError, ValueError, DecimalException):
             self.log("timemachine_skip", symbol=symbol, reason="history unavailable")
