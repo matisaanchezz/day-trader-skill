@@ -73,6 +73,16 @@ def number(value):
     return n
 
 
+def fill_notional(order, qty):
+    if not qty:
+        return Decimal(0)
+    try:
+        price = number(order.get("filled_avg_price"))
+    except (DecimalException, LoopError):
+        return None
+    return qty * price if price > 0 else None
+
+
 def scan_symbols(now, timeout):
     env = {k: v for k, v in os.environ.items() if k not in ("APCA_API_KEY_ID", "APCA_API_SECRET_KEY")}
     try:
@@ -104,15 +114,16 @@ def config(raw):
         raise LoopError("set paper to true; this runner cannot use a live account")
     cfg.update(budget=10000 if cfg["budget"] is None else cfg["budget"],
                risk_per_trade_pct=raw.get("risk_per_trade_pct", 1),
-               max_trades_per_day=raw.get("max_trades_per_day", 9),
+               max_trades_per_day=raw.get("max_trades_per_day", risk.OFF),
+               max_orders_per_day=raw.get("max_orders_per_day", risk.OFF),
                scanner_watchlist_limit=raw.get("scanner_watchlist_limit", 25),
                eod_close_minutes=raw.get("eod_close_minutes", 10),
                wait_for_open=raw.get("wait_for_open", True))
-    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_trades_per_day", "scanner_watchlist_limit")
+    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "scanner_watchlist_limit")
     if "max_daily_loss_usd" in raw:
         keys += ("max_daily_loss_usd",)
     for key in keys:
-        integer = key in ("max_trades_per_day", "eod_close_minutes", "scanner_watchlist_limit")
+        integer = key in ("eod_close_minutes", "scanner_watchlist_limit")
         value = cfg[key]
         if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
                 or (integer and value != int(value))):
@@ -122,10 +133,11 @@ def config(raw):
     if type(cfg["wait_for_open"]) is not bool:
         raise LoopError("wait_for_open must be a boolean")
     budget = number(cfg["budget"])
-    daily_limit = number(raw["max_daily_loss_usd"]) if "max_daily_loss_usd" in raw else budget * 3 / 100
+    daily_limit = budget * 3 / 100
+    if "max_daily_loss_usd" in raw:
+        daily_limit = min(daily_limit, number(raw["max_daily_loss_usd"]))
     cfg["max_daily_loss_usd"] = float(daily_limit)
-    cap = min(budget * number(cfg["risk_per_trade_pct"]) / 100,
-              daily_limit / number(cfg["max_trades_per_day"]))
+    cap = budget * number(cfg["risk_per_trade_pct"]) / 100
     if "max_loss_per_trade_usd" in raw:
         value = raw["max_loss_per_trade_usd"]
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -309,6 +321,7 @@ class Runner:
         if eod_flat and (orders or positions):
             raise LoopError("account is no longer flat during end-of-day reconciliation")
         known, held, reserved, unsafe = set(), {}, Decimal(0), []
+        eod_orders = None
         for client_id, rec in self.orders.items():
             if rec.get("settled"):
                 known.update(rec["broker_ids"])
@@ -316,7 +329,7 @@ class Runner:
             parent = self.broker.lookup(client_id, rec.get("broker_id"))
             if parent is None:
                 if eod_flat and rec["status"] == "reserved" and not rec.get("broker_id"):
-                    rec.update(status="not_found_at_eod", settled=True, remaining="0")
+                    rec.update(status="not_found_at_eod", settled=True, remaining="0", closed_on=day)
                     self.journal.save()
                     self.log("eod_reservation_released", client_order_id=client_id)
                 else:
@@ -333,7 +346,7 @@ class Runner:
                 continue
             known.add(parent["id"])
             legs = parent.get("legs") or []
-            sold, stop_ok = Decimal(0), False
+            sold, stop_ok, exit_fills = Decimal(0), False, []
             for leg in legs:
                 leg_filled = number(leg["filled_qty"])
                 if (leg["symbol"] != rec["symbol"] or leg["side"] != "sell"
@@ -344,9 +357,24 @@ class Runner:
                     raise LoopError("bracket leg mismatch: " + client_id)
                 known.add(leg["id"])
                 sold += leg_filled
+                if leg_filled:
+                    exit_fills.append((leg, leg_filled))
             remaining = filled - sold
             terminal = status in TERMINAL and all(leg["status"] in TERMINAL for leg in legs)
             if eod_flat and terminal and remaining >= 0:
+                if remaining:
+                    if eod_orders is None:
+                        midnight = entry.eastern_to_utc(dt.datetime.fromisoformat(day))
+                        eod_orders = self.broker.list_orders("all", after=midnight)
+                    prefix = "orb-eod-" + day + "-" + rec["symbol"] + "-"
+                    for order in eod_orders:
+                        client_order_id = order["client_order_id"]
+                        if (client_order_id.startswith(prefix) and client_order_id[len(prefix):].isdecimal()
+                                and order["symbol"] == rec["symbol"] and order["side"] == "sell"
+                                and order["type"] == "market" and order["status"] in TERMINAL):
+                            close_filled = number(order["filled_qty"])
+                            if 0 < close_filled <= number(order["qty"]):
+                                exit_fills.append((order, close_filled))
                 remaining = Decimal(0)
             for leg in legs:
                 if (leg["type"] == "stop"
@@ -368,6 +396,33 @@ class Runner:
             settled = terminal and remaining == 0
             changes = {"status": status, "filled_qty": str(filled), "remaining": str(remaining), "settled": settled,
                        "broker_id": parent["id"], "broker_ids": sorted([parent["id"]] + [leg["id"] for leg in legs])}
+            if settled:
+                changes["closed_on"] = day
+                costs = fill_notional(parent, filled)
+                proceeds = [fill_notional(order, qty) for order, qty in exit_fills]
+                if (sum(qty for _, qty in exit_fills) == filled and costs is not None
+                        and all(value is not None for value in proceeds)):
+                    pnl = sum(proceeds) - costs
+                    if exit_fills:
+                        try:
+                            stamps = [utc(order["filled_at"]) for order, _ in exit_fills]
+                            changes["closed_on"] = entry.to_eastern(max(stamps)).date().isoformat()
+                        except (AttributeError, KeyError, TypeError, ValueError, LoopError):
+                            if rec["date"] != day:
+                                pnl = min(pnl, Decimal(0))
+                    changes["realized_pnl"] = str(pnl)
+            elif exit_fills and 0 < sold <= filled:
+                risk_per_share = number(rec["max_loss"]) / qty
+                costs = fill_notional(parent, filled)
+                entry_price = costs / filled if costs is not None else number(rec["limit_price"])
+                realized_loss = Decimal(0)
+                for order, exit_qty in exit_fills:
+                    proceeds = fill_notional(order, exit_qty)
+                    realized_loss += (entry_price * exit_qty - proceeds if proceeds is not None
+                                      else risk_per_share * exit_qty)
+                pending = qty - filled if status in ACTIVE else Decimal(0)
+                exposure = max(realized_loss, Decimal(0)) + risk_per_share * (remaining + pending)
+                changes["open_risk"] = str(max(number(rec["max_loss"]), exposure))
             if any(rec.get(key) != value for key, value in changes.items()):
                 rec.update(changes)
                 self.journal.save()
@@ -443,6 +498,23 @@ class Runner:
     def risk_state(self):
         return {"orders": [dict(rec, status="placed", kind="entry", side="buy")
                            for rec in self.orders.values()]}
+
+    def daily_risk_used(self, day):
+        planned = realized = Decimal(0)
+        for rec in self.orders.values():
+            if not self.paper:
+                if rec["date"] == day:
+                    planned += number(rec["max_loss"])
+            elif not rec.get("settled"):
+                planned += number(rec.get("open_risk", rec["max_loss"]))
+            elif rec.get("closed_on", rec["date"]) == day:
+                if "realized_pnl" in rec:
+                    realized += number(rec["realized_pnl"])
+                elif rec["status"] == "rejected" and rec.get("filled_qty", "0") == "0":
+                    continue
+                else:
+                    planned += number(rec.get("open_risk", rec["max_loss"]))
+        return planned + max(-realized, Decimal(0))
 
     def tick(self, symbols):
         try:
@@ -565,6 +637,16 @@ class Runner:
                 or not 0 <= (now - bar_end).total_seconds() < step):
             self.log("skip", symbol=symbol, reason="stale breakout")
             return
+        state = self.risk_state()
+        used = self.daily_risk_used(day)
+        remaining = number(self.cfg["max_daily_loss_usd"]) - used
+        remaining = remaining.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        if remaining <= 0:
+            self.log("blocked", symbol=symbol, reasons=["daily loss: no planned risk remaining"])
+            return
+        sizing_cfg = self.cfg
+        if remaining < number(self.cfg["max_loss_per_trade_usd"]):
+            sizing_cfg = dict(self.cfg, max_loss_per_trade_usd=float(remaining))
         prices = {p["symbol"]: float(number(p["current_price"])) for p in portfolio["positions"]}
         account, _ = risk.account(self.cfg, portfolio, prices)
         cash = account["cash"]
@@ -576,18 +658,22 @@ class Runner:
             budget = self.cfg["budget"]
             budget_buffer = round(budget * (risk.limit(self.cfg, "cash_buffer_pct") or 0) / 100, 2)
             spendable_cash = min(cash - buffer, budget - budget_buffer - portfolio["allocated"])
-            sized = size.size_trade(plan, self.cfg, budget=budget,
+            sized = size.size_trade(plan, sizing_cfg, budget=budget,
                                     limit=plan["entry"], today=day, spendable_cash=spendable_cash)
         except (size.SizeError, exits.PlanError) as exc:
             self.log("blocked", symbol=symbol, reason=str(exc))
             return
         order = size.bracket_order(sized)
         if order is None:
-            self.log("blocked", symbol=symbol, reason=sized["refusal"])
+            if sizing_cfg is not self.cfg and sized["qty"] == 0 and sized["bound_by"] == "max loss":
+                self.log("blocked", symbol=symbol, reasons=["daily loss: not enough planned risk for one share"])
+            else:
+                self.log("blocked", symbol=symbol, reason=sized["refusal"])
             return
         order.update(time_in_force="gtc", client_order_id=client_id)
-        verdict = risk.check([order], self.cfg, portfolio=portfolio, prices=prices, state=self.risk_state(),
-                             now=self.clock(), cash_buffer_base=portfolio["gross_cash"])["results"][0]
+        verdict = risk.check([order], self.cfg, portfolio=portfolio, prices=prices, state=state,
+                             now=self.clock(), cash_buffer_base=portfolio["gross_cash"],
+                             daily_loss_used=float(used))["results"][0]
         if verdict["verdict"] != "PASS":
             self.log("blocked", symbol=symbol, reasons=verdict["reasons"])
             return
@@ -620,7 +706,7 @@ class Runner:
                 if not isinstance(ack, dict) or ack.get("client_order_id") != client_id or not ack.get("id"):
                     raise LoopError("invalid order acknowledgement")
             except OrderRejected as exc:
-                rec.update(status="rejected", settled=True)
+                rec.update(status="rejected", settled=True, filled_qty="0", closed_on=day, realized_pnl="0")
                 self.journal.save()
                 self.log("rejected", client_order_id=client_id, reason=str(exc))
                 return True

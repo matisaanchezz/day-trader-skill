@@ -102,6 +102,27 @@ class PaperLoop(unittest.TestCase):
         self.now = at
         return self.runner.tick(symbols or ["TSLA"])
 
+    def use_full_risk_fixture(self):
+        self.runner = loop.Runner(self.broker, loop.Journal(self.state), {},
+                                  lambda: self.now, self.events.append, paper=True)
+        for bar in self.broker.feed.chart_data["bars"]:
+            for key in ("o", "h", "l", "c"):
+                bar[key] -= 280
+        self.broker.feed.chart_data["bars"][8]["c"] = 83.32
+
+    def close_bracket(self, at_target=False, include_price=True):
+        client_id, order = self.broker.submissions[-1]
+        parent = self.broker.orders[client_id]
+        price_key = "limit_price" if at_target else "stop_price"
+        price = order["take_profit_limit_price" if at_target else "stop_loss_stop_price"]
+        leg = {"id": "exit-" + client_id, "symbol": order["symbol"], "side": "sell",
+               "type": "limit" if at_target else "stop", "status": "filled",
+               "qty": order["qty"], "filled_qty": order["qty"], price_key: price}
+        if include_price:
+            leg["filled_avg_price"] = price
+        parent.update(status="filled", filled_qty=order["qty"], filled_avg_price=order["limit_price"], legs=[leg])
+        return client_id
+
     def test_dry_run_checks_and_reserves_but_never_submits(self):
         self.runner = self.make_runner(paper=False)
         with patch.object(loop.risk, "check", wraps=loop.risk.check) as check:
@@ -228,28 +249,43 @@ class PaperLoop(unittest.TestCase):
 
     def test_default_trade_count_and_explicit_per_trade_dollar_limit(self):
         self.runner = self.make_runner({"budget": 20000, "max_loss_per_trade_usd": 12})
-        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA", "AMD", "GOOG", "AMZN", "META", "INTC", "ORCL"):
+        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA", "AMD", "GOOG", "AMZN", "META", "INTC", "ORCL", "IBM"):
             self.tick(symbol)
-        self.assertEqual(len(self.broker.submissions), 9)
+        self.assertEqual(len(self.broker.submissions), 11)
         self.assertTrue(all(o["plan"]["max_loss"] <= 50 for _, o in self.broker.submissions))
         self.assertTrue(all(o["plan"]["max_loss"] <= 12 for _, o in self.broker.submissions))
-        self.assertIn("your limit is 9 a day", " ".join(self.events[-1]["reasons"]))
 
-    def test_nine_entries_fit_with_default_budget_and_daily_risk(self):
+    def test_explicit_trade_limit_caps_submissions(self):
+        self.runner = self.make_runner({"max_trades_per_day": 1})
+        self.tick()
+        self.tick("AAPL")
+        self.assertEqual(len(self.broker.submissions), 1)
+        self.assertIn("trades: 1 entries placed today plus 0 passed earlier in this batch, your limit is 1 a day",
+                      self.events[-1]["reasons"])
+
+    def test_explicit_order_limit_caps_submissions(self):
+        self.runner = self.make_runner({"max_orders_per_day": 1})
+        self.tick()
+        self.tick("AAPL")
+        self.assertEqual(len(self.broker.submissions), 1)
+        self.assertIn("daily limit: 1 placed today plus 0 passed earlier in this batch, your limit is 1 a day",
+                      self.events[-1]["reasons"])
+
+    def test_default_per_trade_and_daily_risk(self):
         self.runner = loop.Runner(self.broker, loop.Journal(self.state), {},
                                   lambda: self.now, self.events.append, paper=True)
         self.assertEqual(self.runner.cfg["max_daily_loss_usd"], 300)
-        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 33.33)
-        # Keep the breakout and risk per share, but use prices that fit nine cash-funded entries.
+        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 100)
+        # Keep the breakout and risk per share, but lower prices so cash does not bind first.
         for bar in self.broker.feed.chart_data["bars"]:
             for key in ("o", "h", "l", "c"):
                 bar[key] -= 280
-        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA", "AMD", "GOOG", "AMZN", "META", "INTC", "ORCL"):
+        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA"):
             self.tick(symbol)
-        self.assertEqual(len(self.broker.submissions), 9)
-        self.assertEqual([o["plan"]["max_loss"] for _, o in self.broker.submissions], [29.30] * 9)
+        self.assertEqual(len(self.broker.submissions), 3)
+        self.assertEqual([o["plan"]["max_loss"] for _, o in self.broker.submissions], [99.62] * 3)
         self.assertLessEqual(sum(o["plan"]["max_loss"] for _, o in self.broker.submissions), 300)
-        self.assertIn("your limit is 9 a day", " ".join(self.events[-1]["reasons"]))
+        self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
 
     def test_configured_limits_allow_higher_trade_risk_but_reserve_daily_risk(self):
         self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 110,
@@ -258,11 +294,98 @@ class PaperLoop(unittest.TestCase):
         self.now = BREAKOUT - dt.timedelta(minutes=1)
         self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 70,
                                         "max_trades_per_day": 5, "max_order_usd": 6000})
-        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 14)
+        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 65)
         self.tick("AAPL")
         self.assertEqual(len(self.broker.submissions), 1)
         self.assertGreater(self.broker.submissions[0][1]["plan"]["max_loss"], 50)
         self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
+
+    def test_sizes_to_remaining_daily_risk(self):
+        self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 75})
+        self.tick()
+        self.tick("AAPL")
+        self.assertEqual([order["qty"] for _, order in self.broker.submissions], ["10", "2"], self.events[-1])
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [58.60, 11.72])
+        self.tick("MSFT")
+        self.assertEqual(len(self.broker.submissions), 2)
+        self.assertIn("daily loss: not enough planned risk for one share", self.events[-1]["reasons"])
+
+    def test_target_frees_daily_risk_without_raising_the_cap(self):
+        self.use_full_risk_fixture()
+        self.tick("TSLA")
+        client_id = self.close_bracket(at_target=True)
+        self.tick("AAPL")
+        self.tick("MSFT")
+        self.tick("NVDA")
+        self.tick("AMD")
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100] * 4)
+        record = loop.Journal(self.state).state["orders"][client_id]
+        self.assertEqual(record["realized_pnl"], "100.00")
+        self.assertIn("daily loss: no planned risk remaining", self.events[-1]["reasons"])
+
+    def test_realized_stop_losses_exhaust_daily_risk_after_restart(self):
+        self.use_full_risk_fixture()
+        for symbol in ("TSLA", "AAPL", "MSFT"):
+            self.tick(symbol)
+            self.close_bracket()
+        self.tick("NVDA")
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100] * 3)
+        self.now = BREAKOUT - dt.timedelta(minutes=1)
+        self.runner = self.make_runner()
+        self.tick("AMD")
+        self.assertEqual(len(self.broker.submissions), 3)
+        self.assertEqual(self.runner.daily_risk_used(BREAKOUT.date().isoformat()), 300)
+        self.assertIn("daily loss: no planned risk remaining", self.events[-1]["reasons"])
+
+    def test_unknown_exit_price_keeps_planned_risk(self):
+        self.use_full_risk_fixture()
+        self.tick("TSLA")
+        client_id = self.close_bracket(at_target=True, include_price=False)
+        for symbol in ("AAPL", "MSFT", "NVDA"):
+            self.tick(symbol)
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100] * 3)
+        self.assertTrue(self.runner.orders[client_id]["settled"])
+        self.assertNotIn("realized_pnl", self.runner.orders[client_id])
+        self.assertIn("daily loss: no planned risk remaining", self.events[-1]["reasons"])
+
+    def test_partial_stop_slippage_increases_daily_risk(self):
+        self.use_full_risk_fixture()
+        self.tick("TSLA")
+        client_id, order = self.broker.submissions[0]
+        parent = self.broker.orders[client_id]
+        parent.update(status="filled", filled_qty="20", filled_avg_price=order["limit_price"],
+                      legs=[{"id": "stop", "symbol": "TSLA", "side": "sell", "type": "stop",
+                             "status": "partially_filled", "stop_price": order["stop_loss_stop_price"],
+                             "qty": "20", "filled_qty": "10", "filled_avg_price": "68.32"}])
+        self.broker.holdings = [{"symbol": "TSLA", "qty": "10", "current_price": "78.32", "cost_basis": "833.20"}]
+        self.tick("AAPL")
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100, 100])
+        self.assertEqual(self.runner.daily_risk_used(BREAKOUT.date().isoformat()), 300)
+        self.tick("MSFT")
+        self.assertEqual(len(self.broker.submissions), 2)
+
+    def test_definitive_rejection_releases_daily_risk(self):
+        self.use_full_risk_fixture()
+        self.tick("TSLA")
+        self.tick("AAPL")
+        with patch.object(self.broker, "submit", side_effect=loop.OrderRejected("POST returned HTTP 422")):
+            self.tick("MSFT")
+        self.assertEqual(self.events[-1]["event"], "rejected")
+        self.now = BREAKOUT - dt.timedelta(minutes=1)
+        self.runner = self.make_runner({"max_loss_per_trade_usd": 100})
+        self.tick("NVDA")
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100] * 3)
+
+    def test_canceled_unfilled_entry_releases_daily_risk(self):
+        self.use_full_risk_fixture()
+        self.tick("TSLA")
+        self.tick("AAPL")
+        self.tick("MSFT")
+        client_id = self.broker.submissions[-1][0]
+        self.broker.orders[client_id]["status"] = "canceled"
+        self.tick("NVDA")
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100] * 4)
+        self.assertEqual(self.runner.daily_risk_used(BREAKOUT.date().isoformat()), 300)
 
     def test_configured_budget_covers_pending_and_filled_buys_together(self):
         self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": "off", "max_trades_per_day": 3})
@@ -313,12 +436,14 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(order["qty"], "17")
         self.assertEqual(order["plan"]["max_loss"], 99.62)
         self.assertEqual(loop.config({"budget": 5000, "risk_per_trade_pct": 0.25})["max_loss_per_trade_usd"], 12.50)
-        self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 3.33)
+        self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 10)
         self.assertEqual(loop.config({"max_daily_loss_usd": 1200, "max_loss_per_trade_usd": 125})[
             "max_loss_per_trade_usd"], 100)
+        self.assertEqual(loop.config({"max_daily_loss_usd": 1200})["max_daily_loss_usd"], 300)
         with self.assertRaisesRegex(loop.LoopError, "risk_per_trade_pct cannot exceed 1"):
             loop.config({"risk_per_trade_pct": 1.01})
-        for key in ("max_order_usd", "max_position_pct", "cash_buffer_pct", "min_reward_risk", "max_orders_per_day"):
+        for key in ("max_order_usd", "max_position_pct", "cash_buffer_pct", "min_reward_risk",
+                    "max_trades_per_day", "max_orders_per_day"):
             for bad in (0, None, float("nan")):
                 with self.assertRaises(loop.LoopError, msg="%s=%r" % (key, bad)):
                     loop.config({key: bad})
@@ -327,7 +452,7 @@ class PaperLoop(unittest.TestCase):
         self.broker.close = CLOSE - dt.timedelta(hours=3)
         self.tick()
         parent = next(iter(self.broker.orders.values()))
-        parent.update(status="partially_filled", filled_qty="2")
+        parent.update(status="partially_filled", filled_qty="2", filled_avg_price="364.18")
         self.broker.holdings = [{"symbol": "TSLA", "qty": "2"}]
         threshold = self.broker.close - dt.timedelta(minutes=10)
         self.tick("AAPL", at=threshold - dt.timedelta(seconds=1))
@@ -343,7 +468,7 @@ class PaperLoop(unittest.TestCase):
         self.tick("AAPL", at=threshold + dt.timedelta(seconds=30))
         self.assertEqual(self.broker.closures, [("TSLA", 2)])
         self.assertEqual(self.broker.cancellations, [parent["id"]])
-        close_order.update(status="filled", filled_qty="2")
+        close_order.update(status="filled", filled_qty="2", filled_avg_price="360.00")
         self.tick("AAPL", at=threshold + dt.timedelta(seconds=45))
         self.assertEqual(self.broker.closures, [("TSLA", 2)])
         self.assertIn("position does not match", self.events[-1]["reason"])
@@ -353,6 +478,7 @@ class PaperLoop(unittest.TestCase):
         record = loop.Journal(self.state).state["orders"][parent["client_order_id"]]
         self.assertTrue(record["settled"])
         self.assertEqual((record["status"], record["filled_qty"], record["remaining"]), ("canceled", "2", "0"))
+        self.assertEqual(record["realized_pnl"], "-8.36")
         self.assertEqual(len(self.broker.submissions), 1)
 
     def test_eod_saves_final_status_of_canceled_unfilled_entry(self):
