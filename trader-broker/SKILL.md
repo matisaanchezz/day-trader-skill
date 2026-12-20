@@ -166,15 +166,14 @@ only if your Alpaca plan provides real-time SIP data. The loop polls closed
 The loop reuses the opening-range breakout, midpoint stop, bracket
 sizer and `trader-risk` gate. It reads `trader/config.json` when present
 (`--config PATH` overrides it). The take-profit is 1R: one entry-to-stop
-distance above the entry. The default `budget` is $10,000, with up to 9
-entries and 3% of budget ($300) in cumulative planned risk per New York
-session. Explicit `max_trades_per_day` and `max_daily_loss_usd` settings
-override those session limits.
+distance above the entry. The default `budget` is $10,000, with no entry
+count cap and 3% of budget ($300) in cumulative planned risk per New York
+session. Explicit `max_trades_per_day` or `max_orders_per_day` settings can
+cap entries, and `max_daily_loss_usd` overrides the session risk limit.
 
-Each entry's planned risk cap is the lowest of 1% of budget, any explicit
-`max_loss_per_trade_usd`, and the daily risk limit divided by the entry
-limit. The loop rounds down to cents ($33.33 per entry at defaults).
-`risk_per_trade_pct` can lower the 1% ceiling. Shares are rounded down to
+Each entry's planned risk cap is 1% of budget ($100 at defaults), rounded
+down to cents. `risk_per_trade_pct` and `max_loss_per_trade_usd` can lower
+this cap; the daily risk limit is checked separately. Shares are rounded down to
 whole shares, and cash, position limits, and qualified setups can still
 limit the number of orders. The session limits include reserved orders and
 are not reset by wins, cancellations or a restart in paper mode. The loop

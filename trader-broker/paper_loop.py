@@ -104,15 +104,16 @@ def config(raw):
         raise LoopError("set paper to true; this runner cannot use a live account")
     cfg.update(budget=10000 if cfg["budget"] is None else cfg["budget"],
                risk_per_trade_pct=raw.get("risk_per_trade_pct", 1),
-               max_trades_per_day=raw.get("max_trades_per_day", 9),
+               max_trades_per_day=raw.get("max_trades_per_day", risk.OFF),
+               max_orders_per_day=raw.get("max_orders_per_day", risk.OFF),
                scanner_watchlist_limit=raw.get("scanner_watchlist_limit", 25),
                eod_close_minutes=raw.get("eod_close_minutes", 10),
                wait_for_open=raw.get("wait_for_open", True))
-    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "max_trades_per_day", "scanner_watchlist_limit")
+    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "scanner_watchlist_limit")
     if "max_daily_loss_usd" in raw:
         keys += ("max_daily_loss_usd",)
     for key in keys:
-        integer = key in ("max_trades_per_day", "eod_close_minutes", "scanner_watchlist_limit")
+        integer = key in ("eod_close_minutes", "scanner_watchlist_limit")
         value = cfg[key]
         if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
                 or (integer and value != int(value))):
@@ -124,8 +125,7 @@ def config(raw):
     budget = number(cfg["budget"])
     daily_limit = number(raw["max_daily_loss_usd"]) if "max_daily_loss_usd" in raw else budget * 3 / 100
     cfg["max_daily_loss_usd"] = float(daily_limit)
-    cap = min(budget * number(cfg["risk_per_trade_pct"]) / 100,
-              daily_limit / number(cfg["max_trades_per_day"]))
+    cap = budget * number(cfg["risk_per_trade_pct"]) / 100
     if "max_loss_per_trade_usd" in raw:
         value = raw["max_loss_per_trade_usd"]
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:

@@ -170,10 +170,9 @@ selling or leverage unless you turn them on.
 fixtures or watches Alpaca market data in dry-run mode. Only an explicit
 `--paper` submits orders without per-order prompts, and only to Alpaca's
 paper endpoint. The loop selects candidates with the daily scanner unless
-you pass `--symbols`, targets 1R, and defaults to up to 9 entries per New York
-session. By default it splits a daily planned-risk budget of 3% of capital
-across the nine slots: $300 per day and at most $33.33 per entry on a $10,000
-budget, never more than 1% per trade. See
+you pass `--symbols` and targets 1R. By default there is no daily entry count
+cap: planned risk is capped at 1% per trade and 3% per New York session
+($100 per trade and $300 per session on a $10,000 budget). See
 [paper loop setup and safety](trader-broker/SKILL.md#standalone-alpaca-paper-loop).
 
 **Paper first.** `"paper": true` is the default in `config.example.json`, and

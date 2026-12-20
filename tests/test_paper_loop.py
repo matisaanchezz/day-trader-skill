@@ -228,28 +228,43 @@ class PaperLoop(unittest.TestCase):
 
     def test_default_trade_count_and_explicit_per_trade_dollar_limit(self):
         self.runner = self.make_runner({"budget": 20000, "max_loss_per_trade_usd": 12})
-        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA", "AMD", "GOOG", "AMZN", "META", "INTC", "ORCL"):
+        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA", "AMD", "GOOG", "AMZN", "META", "INTC", "ORCL", "IBM"):
             self.tick(symbol)
-        self.assertEqual(len(self.broker.submissions), 9)
+        self.assertEqual(len(self.broker.submissions), 11)
         self.assertTrue(all(o["plan"]["max_loss"] <= 50 for _, o in self.broker.submissions))
         self.assertTrue(all(o["plan"]["max_loss"] <= 12 for _, o in self.broker.submissions))
-        self.assertIn("your limit is 9 a day", " ".join(self.events[-1]["reasons"]))
 
-    def test_nine_entries_fit_with_default_budget_and_daily_risk(self):
+    def test_explicit_trade_limit_caps_submissions(self):
+        self.runner = self.make_runner({"max_trades_per_day": 1})
+        self.tick()
+        self.tick("AAPL")
+        self.assertEqual(len(self.broker.submissions), 1)
+        self.assertIn("trades: 1 entries placed today plus 0 passed earlier in this batch, your limit is 1 a day",
+                      self.events[-1]["reasons"])
+
+    def test_explicit_order_limit_caps_submissions(self):
+        self.runner = self.make_runner({"max_orders_per_day": 1})
+        self.tick()
+        self.tick("AAPL")
+        self.assertEqual(len(self.broker.submissions), 1)
+        self.assertIn("daily limit: 1 placed today plus 0 passed earlier in this batch, your limit is 1 a day",
+                      self.events[-1]["reasons"])
+
+    def test_default_per_trade_and_daily_risk(self):
         self.runner = loop.Runner(self.broker, loop.Journal(self.state), {},
                                   lambda: self.now, self.events.append, paper=True)
         self.assertEqual(self.runner.cfg["max_daily_loss_usd"], 300)
-        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 33.33)
-        # Keep the breakout and risk per share, but use prices that fit nine cash-funded entries.
+        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 100)
+        # Keep the breakout and risk per share, but lower prices so cash does not bind first.
         for bar in self.broker.feed.chart_data["bars"]:
             for key in ("o", "h", "l", "c"):
                 bar[key] -= 280
-        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA", "AMD", "GOOG", "AMZN", "META", "INTC", "ORCL"):
+        for symbol in ("TSLA", "AAPL", "MSFT", "NVDA"):
             self.tick(symbol)
-        self.assertEqual(len(self.broker.submissions), 9)
-        self.assertEqual([o["plan"]["max_loss"] for _, o in self.broker.submissions], [29.30] * 9)
+        self.assertEqual(len(self.broker.submissions), 3)
+        self.assertEqual([o["plan"]["max_loss"] for _, o in self.broker.submissions], [99.62] * 3)
         self.assertLessEqual(sum(o["plan"]["max_loss"] for _, o in self.broker.submissions), 300)
-        self.assertIn("your limit is 9 a day", " ".join(self.events[-1]["reasons"]))
+        self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
 
     def test_configured_limits_allow_higher_trade_risk_but_reserve_daily_risk(self):
         self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 110,
@@ -258,7 +273,7 @@ class PaperLoop(unittest.TestCase):
         self.now = BREAKOUT - dt.timedelta(minutes=1)
         self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 70,
                                         "max_trades_per_day": 5, "max_order_usd": 6000})
-        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 14)
+        self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 65)
         self.tick("AAPL")
         self.assertEqual(len(self.broker.submissions), 1)
         self.assertGreater(self.broker.submissions[0][1]["plan"]["max_loss"], 50)
@@ -313,12 +328,13 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(order["qty"], "17")
         self.assertEqual(order["plan"]["max_loss"], 99.62)
         self.assertEqual(loop.config({"budget": 5000, "risk_per_trade_pct": 0.25})["max_loss_per_trade_usd"], 12.50)
-        self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 3.33)
+        self.assertEqual(loop.config({"budget": 1000.75})["max_loss_per_trade_usd"], 10)
         self.assertEqual(loop.config({"max_daily_loss_usd": 1200, "max_loss_per_trade_usd": 125})[
             "max_loss_per_trade_usd"], 100)
         with self.assertRaisesRegex(loop.LoopError, "risk_per_trade_pct cannot exceed 1"):
             loop.config({"risk_per_trade_pct": 1.01})
-        for key in ("max_order_usd", "max_position_pct", "cash_buffer_pct", "min_reward_risk", "max_orders_per_day"):
+        for key in ("max_order_usd", "max_position_pct", "cash_buffer_pct", "min_reward_risk",
+                    "max_trades_per_day", "max_orders_per_day"):
             for bad in (0, None, float("nan")):
                 with self.assertRaises(loop.LoopError, msg="%s=%r" % (key, bad)):
                     loop.config({key: bad})
