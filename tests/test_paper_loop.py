@@ -95,15 +95,15 @@ class PaperLoop(unittest.TestCase):
 
     def make_runner(self, cfg=None, paper=True):
         return loop.Runner(self.broker, loop.Journal(self.state if paper else None),
-                           {"max_loss_per_trade_usd": 50, **(cfg or {})},
+                           {"max_loss_per_trade_usd": 50, "timemachine_enabled": False, **(cfg or {})},
                            lambda: self.now, self.events.append, self.kill.exists, paper=paper)
 
     def tick(self, *symbols, at=BREAKOUT):
         self.now = at
         return self.runner.tick(symbols or ["TSLA"])
 
-    def use_full_risk_fixture(self):
-        self.runner = loop.Runner(self.broker, loop.Journal(self.state), {},
+    def use_full_risk_fixture(self, timemachine=False):
+        self.runner = loop.Runner(self.broker, loop.Journal(self.state), {"timemachine_enabled": timemachine},
                                   lambda: self.now, self.events.append, paper=True)
         for bar in self.broker.feed.chart_data["bars"]:
             for key in ("o", "h", "l", "c"):
@@ -272,7 +272,7 @@ class PaperLoop(unittest.TestCase):
                       self.events[-1]["reasons"])
 
     def test_default_per_trade_and_daily_risk(self):
-        self.runner = loop.Runner(self.broker, loop.Journal(self.state), {},
+        self.runner = loop.Runner(self.broker, loop.Journal(self.state), {"timemachine_enabled": False},
                                   lambda: self.now, self.events.append, paper=True)
         self.assertEqual(self.runner.cfg["max_daily_loss_usd"], 300)
         self.assertEqual(self.runner.cfg["max_loss_per_trade_usd"], 100)
@@ -286,6 +286,41 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual([o["plan"]["max_loss"] for _, o in self.broker.submissions], [99.62] * 3)
         self.assertLessEqual(sum(o["plan"]["max_loss"] for _, o in self.broker.submissions), 300)
         self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
+
+    def test_timemachine_ranks_scanner_candidates_before_paper_submission_and_keeps_risk_caps(self):
+        self.use_full_risk_fixture(timemachine=True)
+        scores = {"TSLA": (10, 0.1), "AAPL": (10, 0.3), "MSFT": (10, 0.4),
+                  "NVDA": (10, -0.1), "META": (9, 0.8), "AMD": (10, 0.2)}
+
+        def stats(chart, *_):
+            samples, expectancy = scores[chart["symbol"]]
+            return {"samples": samples, "expectancy_r": expectancy, "win_rate": 0.5}
+
+        self.now = BREAKOUT
+        with (patch.object(loop, "historical_expectancy", side_effect=stats) as history,
+              patch.object(loop, "scan_symbols", return_value=list(scores)) as scan):
+            for _ in range(4):
+                self.runner.tick(None)
+        scan.assert_called_once()
+        self.assertEqual(history.call_count, len(scores))
+        self.assertEqual([o["symbol"] for _, o in self.broker.submissions], ["MSFT", "AAPL", "AMD"])
+        losses = [o["plan"]["max_loss"] for _, o in self.broker.submissions]
+        self.assertTrue(all(loss <= 100 for loss in losses))
+        self.assertLessEqual(sum(losses), 300)
+        self.assertEqual([(e["symbol"], e["reason"]) for e in self.events if e["event"] == "timemachine_skip"],
+                         [("NVDA", "expectancy below minimum"), ("META", "insufficient samples")])
+        self.assertIn("daily loss:", " ".join(self.events[-1]["reasons"]))
+
+    def test_timemachine_history_excludes_incomplete_current_and_future_sessions(self):
+        bars = self.broker.feed.chart_data["bars"][:15]
+        bars += [dict(t=t, o=371, h=371, l=371, c=371, v=100)
+                 for t in range(bars[-1]["t"] + 300, loop.entry.ts_of(CLOSE), 300)]
+        prior = [{**bar, "t": bar["t"] - 3 * 86400} for bar in bars]
+        incomplete = [{**bar, "t": bar["t"] - 4 * 86400} for bar in bars[1:]]
+        future = [{**bar, "t": bar["t"] + 86400} for bar in bars]
+        stats = loop.historical_expectancy({"symbol": "TSLA", "bars": prior + incomplete + bars + future},
+                                           "2026-10-19", "5m", loop.config({}))
+        self.assertEqual(stats, {"samples": 1, "expectancy_r": 1.0, "win_rate": 1.0})
 
     def test_configured_limits_allow_higher_trade_risk_but_reserve_daily_risk(self):
         self.runner = self.make_runner({"max_loss_per_trade_usd": 65, "max_daily_loss_usd": 110,
@@ -428,7 +463,7 @@ class PaperLoop(unittest.TestCase):
 
     def test_percent_cap_sizes_whole_shares_at_default_budget_and_configurable_rate(self):
         self.runner = loop.Runner(self.broker, loop.Journal(self.state),
-                                  {"max_order_usd": 10000, "max_trades_per_day": 3},
+                                  {"max_order_usd": 10000, "max_trades_per_day": 3, "timemachine_enabled": False},
                                   lambda: self.now, self.events.append, paper=True)
         self.tick()
         order = self.broker.submissions[0][1]
@@ -667,7 +702,7 @@ class PaperLoop(unittest.TestCase):
                   dt.date.fromisoformat(day), START.time())),
               patch.object(self.broker, "chart", wraps=self.broker.chart) as chart,
               patch.object(loop, "scan_symbols", side_effect=[["NVDA"], ["AAPL"]]) as scan):
-            self.assertEqual(loop.main(["--kill-file", str(self.kill)]), 130)
+            self.assertEqual(loop.main(["--kill-file", str(self.kill), "--no-timemachine"]), 130)
         self.assertEqual([c.args[0] for c in scan.call_args_list], [START, second_breakout])
         self.assertEqual([c.args[0] for c in chart.call_args_list], ["NVDA", "AAPL"])
         self.assertEqual([e["symbols"] for e in self.events if e["event"] == "scanner_watchlist"],
@@ -704,12 +739,25 @@ class PaperLoop(unittest.TestCase):
         out = io.StringIO()
         with (patch.dict(os.environ, {}, clear=True), redirect_stdout(out),
               patch.object(loop, "build_opener") as opener, patch.object(loop, "scan_symbols") as scan):
-            self.assertEqual(loop.main(["--replay", str(FIXTURE)]), 0)
+            self.assertEqual(loop.main(["--replay", str(FIXTURE), "--no-timemachine"]), 0)
         opener.assert_not_called()
         scan.assert_not_called()
         events = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertEqual(events[-1]["event"], "replay_complete")
         self.assertEqual(events[-1]["proposals"], 1)
+        self.assertFalse(events[-1]["timemachine_enabled"])
+        self.assertEqual(events[-1]["modeled_trades"], 0)
+        self.assertIsNone(events[-1]["expectancy_r"])
+
+    def test_replay_defaults_to_filtered_and_requires_historical_samples(self):
+        out = io.StringIO()
+        with redirect_stdout(out), patch.object(loop, "build_opener") as opener:
+            self.assertEqual(loop.main(["--replay", str(FIXTURE)]), 0)
+        opener.assert_not_called()
+        events = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertTrue(events[-1]["timemachine_enabled"])
+        self.assertEqual(events[-1]["proposals"], 0)
+        self.assertEqual(events[-2]["reason"], "insufficient samples")
 
     def test_incomplete_http_body_halts_tick_without_stopping_runner(self):
         keys = {"APCA_API_KEY_ID": "test-key", "APCA_API_SECRET_KEY": "test-secret"}

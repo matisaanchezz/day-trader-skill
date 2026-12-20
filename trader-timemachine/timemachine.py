@@ -448,6 +448,19 @@ def rule_stop(rule, oh, ol, entry, long):
     return cents_away(entry * (1 - frac) if long else entry * (1 + frac), long)
 
 
+def replay_outcome(bars, entry, stop, target, side="buy"):
+    """Resolve the entry bar and those following it through the exit deadline."""
+    long = side == "buy"
+    risk = (entry - stop) if long else (stop - entry)
+    for bar in bars[1:]:
+        if (bar["l"] <= stop) if long else (bar["h"] >= stop):
+            return "stop", -1.0
+        if (bar["h"] >= target) if long else (bar["l"] <= target):
+            return "target", ((target - entry) if long else (entry - target)) / risk
+    close = bars[-1]["c"]
+    return "close", ((close - entry) if long else (entry - close)) / risk
+
+
 def history_replay(sessions, rule, last, side="buy"):
     """The plan's rule on every past full session: entry = the first bar after the
     opening range to close beyond it (up to the --until bar), then stop first, then
@@ -466,19 +479,9 @@ def history_replay(sessions, rule, last, side="buy"):
         if risk <= 0:
             continue
         t = round(e + rule["target_r"] * risk, 2) if long else round(e - rule["target_r"] * risk, 2)
-        oc = None
-        for b in D[kk + 1:last + 1]:
-            if (b["l"] <= s) if long else (b["h"] >= s):
-                oc = "stop"
-                break
-            if (b["h"] >= t) if long else (b["l"] <= t):
-                oc = "target"
-                break
-        cl = D[last]["c"]
-        R = ((t - e) if long else (e - t)) / risk if oc == "target" else -1.0 if oc == "stop" else \
-            ((cl - e) if long else (e - cl)) / risk
+        oc, R = replay_outcome(D[kk:last + 1], e, s, t, side)
         trades.append({"date": d, "time": clock12(OPEN_MIN + 5 * (kk + 1)), "entry": e, "stop": s, "target": t,
-                       "outcome": oc or "close", "R": round(R, 2)})
+                       "outcome": oc, "R": round(R, 2)})
     return {
         "sessions": len(sessions), "triggered": len(trades),
         "target": sum(1 for x in trades if x["outcome"] == "target"),

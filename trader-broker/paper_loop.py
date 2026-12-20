@@ -4,6 +4,7 @@ import argparse
 import datetime as dt
 from decimal import Decimal, DecimalException, ROUND_DOWN
 import fcntl
+import gzip
 from http.client import HTTPException
 import importlib.util
 import json
@@ -11,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+from statistics import mean
 import subprocess
 import sys
 import time
@@ -31,6 +33,7 @@ entry = load("trader-entry", "entry")
 exits = load("trader-exit", "exit")
 size = load("trader-budget", "size")
 risk = load("trader-risk", "check")
+timemachine = load("trader-timemachine", "timemachine")
 PAPER = "https://paper-api.alpaca.markets"
 DATA = "https://data.alpaca.markets"
 UTC = dt.timezone.utc
@@ -39,6 +42,7 @@ ACTIVE = {"accepted", "pending_new", "new", "partially_filled", "pending_cancel"
 TERMINAL = {"filled", "canceled", "expired", "rejected"}
 WORKING_STOP = {"new", "partially_filled"}
 SCANNER = Path(__file__).resolve().parent.parent / "trader-scanner" / "scan.py"
+HISTORY_DAYS = 60
 
 
 class LoopError(Exception):
@@ -118,12 +122,16 @@ def config(raw):
                max_orders_per_day=raw.get("max_orders_per_day", risk.OFF),
                scanner_watchlist_limit=raw.get("scanner_watchlist_limit", 25),
                eod_close_minutes=raw.get("eod_close_minutes", 10),
-               wait_for_open=raw.get("wait_for_open", True))
-    keys = ("budget", "risk_per_trade_pct", "eod_close_minutes", "scanner_watchlist_limit")
+               wait_for_open=raw.get("wait_for_open", True),
+               timemachine_enabled=raw.get("timemachine_enabled", True),
+               timemachine_min_trades=raw.get("timemachine_min_trades", 10),
+               timemachine_min_expectancy_r=raw.get("timemachine_min_expectancy_r", 0.10))
+    integers = ("eod_close_minutes", "scanner_watchlist_limit", "timemachine_min_trades")
+    keys = ("budget", "risk_per_trade_pct", *integers)
     if "max_daily_loss_usd" in raw:
         keys += ("max_daily_loss_usd",)
     for key in keys:
-        integer = key in ("eod_close_minutes", "scanner_watchlist_limit")
+        integer = key in integers
         value = cfg[key]
         if (type(value) not in (int, float) or not math.isfinite(value) or value <= 0
                 or (integer and value != int(value))):
@@ -132,6 +140,11 @@ def config(raw):
         raise LoopError("risk_per_trade_pct cannot exceed 1; eod_close_minutes cannot exceed 390")
     if type(cfg["wait_for_open"]) is not bool:
         raise LoopError("wait_for_open must be a boolean")
+    if type(cfg["timemachine_enabled"]) is not bool:
+        raise LoopError("timemachine_enabled must be a boolean")
+    expectancy = cfg["timemachine_min_expectancy_r"]
+    if type(expectancy) not in (int, float) or not math.isfinite(expectancy) or not 0 <= expectancy <= 1:
+        raise LoopError("timemachine_min_expectancy_r must be between 0 and 1")
     budget = number(cfg["budget"])
     daily_limit = budget * 3 / 100
     if "max_daily_loss_usd" in raw:
@@ -152,6 +165,51 @@ def config(raw):
     except risk.RiskError as exc:
         raise LoopError(str(exc)) from None
     return cfg
+
+
+def orb_plan(symbol, day, trigger, opening):
+    plan = exits.compute(trigger["price"], "or_mid", None, "r", Decimal(1),
+                         opening["high"], opening["low"])
+    return dict(plan, symbol=symbol, date=day, setup="orb", entry_time=trigger["time"])
+
+
+def group_bars(bars):
+    days = {}
+    for bar in bars:
+        day = entry.to_eastern(entry.utc_of(bar["t"])).date().isoformat()
+        days.setdefault(day, []).append(bar)
+    return days
+
+
+def historical_expectancy(chart, before, interval, cfg):
+    """Score the paper loop's ORB on complete regular sessions before today."""
+    results = []
+    step = entry.INTERVALS[interval]
+    for day, bars in group_bars(chart["bars"]).items():
+        if day >= before:
+            continue
+        date = dt.date.fromisoformat(day)
+        opening, closing = entry.session(date)
+        if closing != entry.CLOSE:
+            continue
+        cutoff = dt.datetime.combine(date, closing) - dt.timedelta(minutes=cfg["eod_close_minutes"])
+        at = entry.eastern_to_utc(cutoff)
+        res = entry.evaluate({"symbol": chart["symbol"], "bars": bars}, at, interval=interval, cfg=cfg)
+        trigger = res["trigger"]
+        closed = res["_bars"]
+        expected = (cutoff - dt.datetime.combine(date, opening)).total_seconds() // step
+        if (not trigger or len(closed) != expected
+                or closed[trigger["bar_index"]]["end"] >= cutoff):
+            continue
+        try:
+            plan = orb_plan(chart["symbol"], day, trigger, res["opening_range"])
+        except exits.PlanError:
+            continue
+        _, result = timemachine.replay_outcome(closed[trigger["bar_index"]:],
+                                               *(float(plan[k]) for k in ("entry", "stop", "target")))
+        results.append(result)
+    return {"samples": len(results), "expectancy_r": mean(results) if results else None,
+            "win_rate": sum(r > 0 for r in results) / len(results) if results else None}
 
 
 class Alpaca:
@@ -229,7 +287,7 @@ class Alpaca:
     def chart(self, symbol, start, now, interval):
         bars, token = [], None
         params = {"timeframe": "1Min" if interval == "1m" else "5Min", "feed": self.feed,
-                  "adjustment": "raw", "start": wire_time(start), "end": wire_time(now)}
+                  "adjustment": "raw", "start": wire_time(start), "end": wire_time(now), "limit": 10000}
         for _ in range(10):
             if token:
                 params["page_token"] = token
@@ -298,6 +356,8 @@ class Runner:
         self.poll_by = None
         self.scan_day = None
         self.scan_watchlist = []
+        self.score_day = None
+        self.scores = {}
 
     def log(self, event, **fields):
         self.emit(dict(fields, event=event, at=wire_time(self.clock())))
@@ -598,9 +658,25 @@ class Runner:
         if now <= start:
             return
         try:
-            for symbol in symbols:
-                if self.is_closing(market, self.clock()) or self.consider(symbol, day, start, portfolio):
-                    break
+            if self.cfg["timemachine_enabled"]:
+                signals = []
+                for symbol in symbols:
+                    if self.is_closing(market, self.clock()):
+                        break
+                    signal = self.find_signal(symbol, day, start, portfolio)
+                    if signal and not self.is_closing(market, self.clock()):
+                        score = self.score_signal(symbol, day, start)
+                        if score is not None:
+                            signals.append((score, symbol, signal))
+                        else:
+                            self.seen.add((signal[0], signal[3]))
+                for _, symbol, signal in sorted(signals, key=lambda row: row[0], reverse=True):
+                    if self.is_closing(market, self.clock()) or self.consider(symbol, day, start, portfolio, signal):
+                        break
+            else:
+                for symbol in symbols:
+                    if self.is_closing(market, self.clock()) or self.consider(symbol, day, start, portfolio):
+                        break
         except Exception:
             now = self.clock()
             if self.is_closing(market, now):
@@ -610,7 +686,30 @@ class Runner:
         if self.is_closing(market, now):
             return self.close_session(market, now, day)
 
-    def consider(self, symbol, day, start, portfolio):
+    def score_signal(self, symbol, day, start):
+        if self.score_day != day:
+            self.score_day = day
+            self.scores.clear()
+        if symbol in self.scores:
+            return self.scores[symbol]
+        try:
+            chart = self.broker.chart(symbol, start - dt.timedelta(days=HISTORY_DAYS), start, self.interval)
+            stats = historical_expectancy(chart, day, self.interval, self.cfg)
+        except (LoopError, entry.EntryError, KeyError, TypeError, ValueError, DecimalException):
+            self.log("timemachine_skip", symbol=symbol, reason="history unavailable")
+            return
+        score = stats["expectancy_r"]
+        if stats["samples"] < self.cfg["timemachine_min_trades"]:
+            self.log("timemachine_skip", symbol=symbol, reason="insufficient samples", **stats)
+            return
+        if score < self.cfg["timemachine_min_expectancy_r"]:
+            self.log("timemachine_skip", symbol=symbol, reason="expectancy below minimum", **stats)
+            return
+        self.log("timemachine_pass", symbol=symbol, **stats)
+        self.scores[symbol] = score
+        return score
+
+    def find_signal(self, symbol, day, start, portfolio):
         client_id = "orb-paper-" + day + "-" + symbol
         if client_id in self.orders or any(p["symbol"] == symbol for p in portfolio["positions"]):
             return
@@ -631,10 +730,21 @@ class Runner:
         signal = (client_id, bar_end)
         if signal in self.seen:
             return
-        self.seen.add(signal)
         latest = res["_bars"][-1]["slot"]
         if (bar_end <= self.started or latest != trigger["bar_index"]
                 or not 0 <= (now - bar_end).total_seconds() < step):
+            self.seen.add(signal)
+            self.log("skip", symbol=symbol, reason="stale breakout")
+            return
+        return client_id, trigger, opening, bar_end, step
+
+    def consider(self, symbol, day, start, portfolio, signal=None):
+        signal = signal or self.find_signal(symbol, day, start, portfolio)
+        if signal is None:
+            return
+        client_id, trigger, opening, bar_end, step = signal
+        self.seen.add((client_id, bar_end))
+        if not 0 <= (self.clock() - bar_end).total_seconds() < step:
             self.log("skip", symbol=symbol, reason="stale breakout")
             return
         state = self.risk_state()
@@ -652,9 +762,7 @@ class Runner:
         cash = account["cash"]
         buffer = risk.cash_buffer(self.cfg, portfolio["gross_cash"], account["values"])
         try:
-            plan = exits.compute(trigger["price"], "or_mid", None, "r", Decimal(1),
-                                 opening["high"], opening["low"])
-            plan = dict(plan, symbol=symbol, date=day, setup="orb", entry_time=trigger["time"])
+            plan = orb_plan(symbol, day, trigger, opening)
             budget = self.cfg["budget"]
             budget_buffer = round(budget * (risk.limit(self.cfg, "cash_buffer_pct") or 0) / 100, 2)
             spendable_cash = min(cash - buffer, budget - budget_buffer - portfolio["allocated"])
@@ -690,6 +798,8 @@ class Runner:
         rec = {key: order[key] for key in ("symbol", "qty", "limit_price")}
         rec.update(date=day, max_loss=verdict["max_loss"], stop=order["stop_loss_stop_price"],
                    target=order["take_profit_limit_price"], status="reserved", settled=not self.paper, broker_ids=[])
+        if not self.paper:
+            rec["bar_end"] = wire_time(bar_end)
         self.orders[client_id] = rec
         self.journal.save()
         cost = float(rec["qty"]) * float(rec["limit_price"])
@@ -721,14 +831,46 @@ class Runner:
 
 class Replay:
     def __init__(self, path, clock):
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        self.chart_data = entry.parse_chart(json.dumps(doc), "")
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8") as fixture:
+            self.chart_data = entry.parse_chart(fixture.read(), "")
         self.symbol = self.chart_data["symbol"]
         self.now = clock
         self.chart_data["data_time"] = None
+        self.days = group_bars(self.chart_data["bars"])
 
     def chart(self, symbol, start, now, interval):
-        return self.chart_data
+        first = entry.to_eastern(start).date().isoformat()
+        last = entry.to_eastern(now).date().isoformat()
+        if first == last:
+            bars = self.days.get(first, [])
+        else:
+            bars = [bar for day, rows in self.days.items() if first <= day < last for bar in rows
+                    if entry.ts_of(start) <= bar["t"] < entry.ts_of(now)]
+        return dict(self.chart_data, bars=bars)
+
+    def performance(self, orders, interval, cfg):
+        results = []
+        pnl = 0.0
+        step = entry.INTERVALS[interval]
+        for order in orders:
+            day = dt.date.fromisoformat(order["date"])
+            close = dt.datetime.combine(day, entry.session(day)[1])
+            cutoff = close - dt.timedelta(minutes=cfg["eod_close_minutes"])
+            trigger_bar = entry.ts_of(utc(order["bar_end"])) - step
+            last_bar = entry.ts_of(entry.eastern_to_utc(cutoff)) // step * step - step
+            slots = {bar["t"]: bar for bar in self.days[order["date"]]}
+            stamps = range(trigger_bar, last_bar + 1, step)
+            if not stamps or any(ts not in slots for ts in stamps):
+                continue
+            price, stop, target = (float(order[k]) for k in ("limit_price", "stop", "target"))
+            _, result = timemachine.replay_outcome([slots[ts] for ts in stamps], price, stop, target)
+            results.append(result)
+            pnl += result * (price - stop) * float(order["qty"])
+        return {"modeled_trades": len(results),
+                "win_rate": round(sum(r > 0 for r in results) / len(results), 4) if results else None,
+                "expectancy_r": round(mean(results), 4) if results else None,
+                "pnl_usd": round(pnl, 2)}
 
     def clock(self):
         now = self.now()
@@ -750,6 +892,8 @@ def run(args):
     default_config = Path("trader/config.json")
     config_path = args.config or (default_config if default_config.exists() else None)
     raw = json.loads(config_path.read_text(encoding="utf-8")) if config_path else {}
+    if args.no_timemachine:
+        raw["timemachine_enabled"] = False
     interval = args.interval or "5m"
     killed = lambda: args.kill_file.exists()
     if args.replay:
@@ -766,7 +910,9 @@ def run(args):
         runner = Runner(feed, Journal(), raw, clock, emit, killed, interval=interval)
         for now in ends:
             runner.tick([feed.symbol])
-        runner.log("replay_complete", symbol=feed.symbol, bars=len(ends), proposals=len(runner.orders))
+        runner.log("replay_complete", symbol=feed.symbol, bars=len(ends), proposals=len(runner.orders),
+                   timemachine_enabled=runner.cfg["timemachine_enabled"],
+                   **feed.performance(runner.orders.values(), interval, runner.cfg))
         return
     symbols = list(dict.fromkeys(s.upper() for s in args.symbols)) if args.symbols else None
     if symbols is not None and not all(risk.TICKER.fullmatch(s) for s in symbols):
@@ -812,6 +958,7 @@ def main(argv=None):
     parser.add_argument("--kill-file", type=Path, default=Path("trader/state/alpaca-paper.kill"))
     parser.add_argument("--feed", choices=("iex", "sip"), default="iex")
     parser.add_argument("--interval", choices=("1m", "5m"))
+    parser.add_argument("--no-timemachine", action="store_true", help="bypass the Time Machine filter and ranking")
     parser.add_argument("--every", type=int, default=15, help="seconds between polls")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)

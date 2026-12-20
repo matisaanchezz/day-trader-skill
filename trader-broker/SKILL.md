@@ -133,12 +133,14 @@ end at the close: one more reason to be flat by then.
 `paper_loop.py` runs independently of Claude and never calls a live trading
 endpoint. Dry-run is the default. Pass `--paper` explicitly to submit paper
 orders without per-order prompts. This does not change any confirmation
-setting for the manual connector.
+setting for the manual connector. This repository does not schedule or
+start the loop; an operator or deployment must launch it. A running loop
+waits for the next market session by default.
 
 Run from the repository root on a Unix-like system:
 
 ```bash
-python3 trader-broker/paper_loop.py --replay tests/fixtures/trader-entry/TSLA-2026-10-19-5m.json
+python3 trader-broker/paper_loop.py --replay tests/fixtures/trader-timemachine/TSLA-60d5m.json.gz
 python3 trader-scanner/scan.py universe                   # create/refresh trader/universe.txt
 python3 trader-broker/paper_loop.py --feed iex            # dry-run with the daily scanner
 python3 trader-broker/paper_loop.py --feed iex --paper
@@ -149,15 +151,30 @@ Without `--symbols`, the loop runs `trader-scanner daily` against
 `trader/universe.txt` on its first eligible open-market tick each New York
 session. It keeps up to the top 25 liquidity-ranked matches for that session
 (`scanner_watchlist_limit` in the config overrides 25). The limit does not
-apply to explicit `--symbols`. The opening-range breakout and risk gate
-still decide whether to enter.
+apply to explicit `--symbols`. Fresh opening-range breakouts (including for
+explicit symbols) then pass through Time Machine before the normal risk gate.
 No matches, a missing universe, or a failed scan means no new entries until
 the next session (or a restart). Check `scanner_watchlist` or
 `scanner_unavailable` in the output. The scan does not write a watchlist.
 
-Replay needs no keys or network. It steps through the recorded closed bars
-and logs what the risk gate would have allowed; it does not simulate fills or
-report performance. For Alpaca data or paper orders, use a dedicated paper
+Time Machine replays each symbol's ORB over the prior 60 calendar days
+using the same bar interval, entry window, midpoint stop, 1R target and
+end-of-day exit window. It defaults to at least 10 triggered trades
+(`timemachine_min_trades`) and mean return of at least +0.10R
+(`timemachine_min_expectancy_r`). Missing or insufficient history blocks a
+signal. Passing signals in the same poll rank highest expectancy first.
+Use `--no-timemachine` (or set `timemachine_enabled` to false) to run the
+original order without historical scoring. This is a historical estimate,
+not a prediction.
+
+Replay needs no keys or network. It steps through recorded closed bars and
+reports approved proposals plus modeled trade count, win rate, expectancy
+and P&L in `replay_complete`. Performance assumes every proposal fills at
+its limit, stops win if both exits are touched in one bar, and remaining
+trades exit at the last bar close through the flatten cutoff. It omits
+trades with incomplete exit bars and does not model slippage, fees or
+broker fills. Use the same file with and without `--no-timemachine` to compare.
+For Alpaca data or paper orders, use a dedicated paper
 account and set `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` in the runner's
 environment without putting them in chat or source control. Use `--feed sip`
 only if your Alpaca plan provides real-time SIP data. The loop polls closed
