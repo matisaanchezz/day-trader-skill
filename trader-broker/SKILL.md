@@ -167,18 +167,22 @@ The loop reuses the opening-range breakout, midpoint stop, bracket
 sizer and `trader-risk` gate. It reads `trader/config.json` when present
 (`--config PATH` overrides it). The take-profit is 1R: one entry-to-stop
 distance above the entry. The default `budget` is $10,000, with no entry
-count cap and 3% of budget ($300) in cumulative planned risk per New York
-session. Explicit `max_trades_per_day` or `max_orders_per_day` settings can
-cap entries, and `max_daily_loss_usd` overrides the session risk limit.
+count cap and a 3% risk limit ($300) per New York session. Explicit
+`max_trades_per_day` or `max_orders_per_day` settings can cap entries, and
+`max_daily_loss_usd` can lower the session risk limit.
 
 Each entry's planned risk cap is 1% of budget ($100 at defaults), rounded
 down to cents. `risk_per_trade_pct` and `max_loss_per_trade_usd` can lower
-this cap. The loop also sizes down to the remaining daily planned risk.
-Shares are rounded down to whole shares, and cash, position limits, and qualified setups can still
-limit the number of orders. The session limits include reserved orders and
-are not reset by wins, cancellations or a restart in paper mode. The loop
-is long-only, cash-funded and limited to US stocks and ETFs. Stops can slip;
-these limits do not guarantee a maximum realized loss.
+this cap. The loop also sizes down to the remaining daily risk. In paper
+mode, the daily limit counts planned risk on pending and open orders plus
+net realized losses. Closing a trade releases its planned risk once fills
+are reconciled; if fill prices are missing, its planned risk still counts.
+Gains can offset realized losses but cannot raise the daily risk limit.
+Dry runs and replay reserve planned risk for the session because they do
+not simulate fills. Shares are rounded down to whole shares. Cash, position
+limits, and qualified setups can still limit orders. The loop is long-only,
+cash-funded and limited to US stocks and ETFs. Stops can slip; these limits
+do not guarantee a maximum realized loss.
 
 Keep the journal at `trader/state/alpaca-paper.json` (or one stable `--state`
 path per dedicated account). The runner reconciles orders and positions before

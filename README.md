@@ -171,7 +171,8 @@ fixtures or watches Alpaca market data in dry-run mode. Only an explicit
 `--paper` submits orders without per-order prompts, and only to Alpaca's
 paper endpoint. The loop selects candidates with the daily scanner unless
 you pass `--symbols` and targets 1R. By default there is no daily entry count
-cap: planned risk is capped at 1% per trade and 3% per New York session
+cap: planned risk is capped at 1% per trade, and realized net losses plus
+outstanding planned risk are capped at 3% per New York session
 ($100 per trade and $300 per session on a $10,000 budget). See
 [paper loop setup and safety](trader-broker/SKILL.md#standalone-alpaca-paper-loop).
 

@@ -440,12 +440,13 @@ def cash_buffer(cfg, gross_cash, values):
 
 
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
-          cash_buffer_base=None, broker_positions=None):
+          cash_buffer_base=None, broker_positions=None, daily_loss_used=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
     now          naive UTC (default: the real clock); its New York date is "today"
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh
     cash_buffer_base  gross cash for buffer sizing if portfolio cash is already reduced by reservations
+    daily_loss_used   optional broker-reconciled daily risk already used, instead of planned entry loss
     broker_positions  {SYM: signed qty} the broker holds now (a missing symbol = 0); None = unknown,
                       then only an order's own "broker_qty" confirms a sell as an exit"""
     c = dict(DEFAULTS)
@@ -469,6 +470,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                             "the daily loss" % (r.get("side"), r.get("symbol")))
         else:
             loss_today += ml
+    if daily_loss_used is not None:
+        loss_today = daily_loss_used
     placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
     win_reasons, win_warns = window_check(now_et, c)
     pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
