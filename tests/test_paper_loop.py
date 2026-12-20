@@ -739,7 +739,7 @@ class PaperLoop(unittest.TestCase):
         out = io.StringIO()
         with (patch.dict(os.environ, {}, clear=True), redirect_stdout(out),
               patch.object(loop, "build_opener") as opener, patch.object(loop, "scan_symbols") as scan):
-            self.assertEqual(loop.main(["--replay", str(FIXTURE), "--no-timemachine"]), 0)
+            self.assertEqual(loop.main(["--replay", str(FIXTURE)]), 0)
         opener.assert_not_called()
         scan.assert_not_called()
         events = [json.loads(line) for line in out.getvalue().splitlines()]
@@ -749,15 +749,27 @@ class PaperLoop(unittest.TestCase):
         self.assertEqual(events[-1]["modeled_trades"], 0)
         self.assertIsNone(events[-1]["expectancy_r"])
 
-    def test_replay_defaults_to_filtered_and_requires_historical_samples(self):
+    def test_replay_filter_is_opt_in_and_requires_historical_samples(self):
         out = io.StringIO()
         with redirect_stdout(out), patch.object(loop, "build_opener") as opener:
-            self.assertEqual(loop.main(["--replay", str(FIXTURE)]), 0)
+            self.assertEqual(loop.main(["--replay", str(FIXTURE), "--timemachine"]), 0)
         opener.assert_not_called()
         events = [json.loads(line) for line in out.getvalue().splitlines()]
         self.assertTrue(events[-1]["timemachine_enabled"])
         self.assertEqual(events[-1]["proposals"], 0)
         self.assertEqual(events[-2]["reason"], "insufficient samples")
+
+    def test_no_timemachine_overrides_config(self):
+        config_path = self.state.parent / "config.json"
+        config_path.write_text('{"timemachine_enabled": true}', encoding="utf-8")
+        for flags, enabled, proposals in (([], True, 0), (["--no-timemachine"], False, 1)):
+            with self.subTest(flags=flags):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(loop.main(["--replay", str(FIXTURE), "--config", str(config_path), *flags]), 0)
+                final = json.loads(out.getvalue().splitlines()[-1])
+                self.assertIs(final["timemachine_enabled"], enabled)
+                self.assertEqual(final["proposals"], proposals)
 
     def test_incomplete_http_body_halts_tick_without_stopping_runner(self):
         keys = {"APCA_API_KEY_ID": "test-key", "APCA_API_SECRET_KEY": "test-secret"}

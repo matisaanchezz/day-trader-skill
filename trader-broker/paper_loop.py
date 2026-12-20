@@ -123,7 +123,7 @@ def config(raw):
                scanner_watchlist_limit=raw.get("scanner_watchlist_limit", 25),
                eod_close_minutes=raw.get("eod_close_minutes", 10),
                wait_for_open=raw.get("wait_for_open", True),
-               timemachine_enabled=raw.get("timemachine_enabled", True),
+               timemachine_enabled=raw.get("timemachine_enabled", False),
                timemachine_min_trades=raw.get("timemachine_min_trades", 10),
                timemachine_min_expectancy_r=raw.get("timemachine_min_expectancy_r", 0.10))
     integers = ("eod_close_minutes", "scanner_watchlist_limit", "timemachine_min_trades")
@@ -892,8 +892,8 @@ def run(args):
     default_config = Path("trader/config.json")
     config_path = args.config or (default_config if default_config.exists() else None)
     raw = json.loads(config_path.read_text(encoding="utf-8")) if config_path else {}
-    if args.no_timemachine:
-        raw["timemachine_enabled"] = False
+    if args.timemachine is not None:
+        raw["timemachine_enabled"] = args.timemachine
     interval = args.interval or "5m"
     killed = lambda: args.kill_file.exists()
     if args.replay:
@@ -958,7 +958,11 @@ def main(argv=None):
     parser.add_argument("--kill-file", type=Path, default=Path("trader/state/alpaca-paper.kill"))
     parser.add_argument("--feed", choices=("iex", "sip"), default="iex")
     parser.add_argument("--interval", choices=("1m", "5m"))
-    parser.add_argument("--no-timemachine", action="store_true", help="bypass the Time Machine filter and ranking")
+    scoring = parser.add_mutually_exclusive_group()
+    scoring.add_argument("--timemachine", action="store_true", help="opt in to historical filtering and ranking")
+    scoring.add_argument("--no-timemachine", action="store_false", dest="timemachine",
+                         help="bypass historical filtering and ranking even if enabled in config")
+    parser.set_defaults(timemachine=None)
     parser.add_argument("--every", type=int, default=15, help="seconds between polls")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
