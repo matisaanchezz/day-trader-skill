@@ -364,6 +364,29 @@ class PaperLoop(unittest.TestCase):
         self.tick("MSFT")
         self.assertEqual(len(self.broker.submissions), 2)
 
+    def test_definitive_rejection_releases_daily_risk(self):
+        self.use_full_risk_fixture()
+        self.tick("TSLA")
+        self.tick("AAPL")
+        with patch.object(self.broker, "submit", side_effect=loop.OrderRejected("POST returned HTTP 422")):
+            self.tick("MSFT")
+        self.assertEqual(self.events[-1]["event"], "rejected")
+        self.now = BREAKOUT - dt.timedelta(minutes=1)
+        self.runner = self.make_runner({"max_loss_per_trade_usd": 100})
+        self.tick("NVDA")
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100] * 3)
+
+    def test_canceled_unfilled_entry_releases_daily_risk(self):
+        self.use_full_risk_fixture()
+        self.tick("TSLA")
+        self.tick("AAPL")
+        self.tick("MSFT")
+        client_id = self.broker.submissions[-1][0]
+        self.broker.orders[client_id]["status"] = "canceled"
+        self.tick("NVDA")
+        self.assertEqual([order["plan"]["max_loss"] for _, order in self.broker.submissions], [100] * 4)
+        self.assertEqual(self.runner.daily_risk_used(BREAKOUT.date().isoformat()), 300)
+
     def test_configured_budget_covers_pending_and_filled_buys_together(self):
         self.runner = self.make_runner({"budget": 5000, "cash_buffer_pct": "off", "max_trades_per_day": 3})
         self.tick()

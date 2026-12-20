@@ -510,6 +510,8 @@ class Runner:
             elif rec.get("closed_on", rec["date"]) == day:
                 if "realized_pnl" in rec:
                     realized += number(rec["realized_pnl"])
+                elif rec["status"] == "rejected" and rec.get("filled_qty", "0") == "0":
+                    continue
                 else:
                     planned += number(rec.get("open_risk", rec["max_loss"]))
         return planned + max(-realized, Decimal(0))
@@ -704,7 +706,7 @@ class Runner:
                 if not isinstance(ack, dict) or ack.get("client_order_id") != client_id or not ack.get("id"):
                     raise LoopError("invalid order acknowledgement")
             except OrderRejected as exc:
-                rec.update(status="rejected", settled=True)
+                rec.update(status="rejected", settled=True, filled_qty="0", closed_on=day, realized_pnl="0")
                 self.journal.save()
                 self.log("rejected", client_order_id=client_id, reason=str(exc))
                 return True
