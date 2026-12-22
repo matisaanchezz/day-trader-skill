@@ -3,7 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from decimal import Decimal
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from _load import ROOT
 
@@ -102,6 +103,18 @@ class Client(unittest.TestCase):
                                                        "symbol": "QQQ", "qty": "3", "order_class": "oto",
                                                        "time_in_force": "gtc", "type": "limit",
                                                        "limit_price": "92.30", "stop_loss": {"stop_price": "90.21"}})
+
+    def test_only_definitive_order_errors_are_rejections(self):
+        broker = daily.AlpacaDailyClient(paper=True, dry_run=False)
+        broker.opener = Mock()
+        for status, message, expected in [(422, "invalid stop price", daily.OrderRejected),
+                                          (422, "client_order_id must be unique", daily.BotError),
+                                          (500, "internal error", daily.BotError)]:
+            raw = json.dumps({"code": status * 100000, "message": message}).encode()
+            broker.opener.open.side_effect = HTTPError(daily.PAPER, status, "", {}, BytesIO(raw))
+            with self.assertRaises(expected) as caught:
+                broker.submit_market_sell("test", "QQQ", 1)
+            self.assertIs(type(caught.exception), expected)
 
     def test_daily_bars_pages_use_split_adjustment_and_configured_feed(self):
         broker = daily.AlpacaDailyClient(feed="sip")
@@ -254,6 +267,27 @@ class DailyBots(unittest.TestCase):
         self.run_strategy(Breakout20, paper=True, reservations=reservations)
         self.assertEqual(self.events_for("unresolved_account_entries"), [{"symbols": ["MSFT"]}])
         self.assertNotIn(("buy", "MSFT"), self.broker.writes)
+
+    def test_rejected_buy_clears_ledger_and_account_reservation(self):
+        reservations = daily.EntryReservations()
+        with patch.object(self.broker, "submit_oto_buy", side_effect=daily.OrderRejected("invalid stop")):
+            ledger = self.run_strategy(RSI2, paper=True, reservations=reservations)
+        self.assertNotIn("QQQ", ledger.positions)
+        self.assertEqual(reservations.pending, {})
+        self.assertEqual(self.events_for("entry_rejected")[0]["symbol"], "QQQ")
+
+    def test_rejected_sell_can_retry_without_the_canceled_stop(self):
+        ledger = self.ledger(RSI2)
+        options = SimpleNamespace(paper=True, symbols=("QQQ",), allocation_pct=Decimal(".5"), risk_pct=Decimal(".01"))
+        runner = daily.DailyRun(self.broker, ledger, daily.EntryReservations(), RSI2, options,
+                                lambda event, **fields: self.events.append((event, fields)))
+        with patch.object(self.broker, "submit_market_sell", side_effect=daily.OrderRejected("rejected")):
+            with self.assertRaises(daily.OrderRejected):
+                runner.run()
+        self.assertNotIn("exit_client_id", ledger.positions["AAPL"])
+        self.assertEqual(self.events_for("exit_rejected_unprotected")[0]["symbol"], "AAPL")
+        runner.run()
+        self.assertIn(("sell", "AAPL"), self.broker.writes)
 
     def test_ledger_permissions_binding_and_lock(self):
         with TemporaryDirectory() as directory:

@@ -32,6 +32,10 @@ class BotError(Exception):
     pass
 
 
+class OrderRejected(BotError):
+    pass
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -71,7 +75,17 @@ class AlpacaDailyClient:
         except HTTPError as exc:
             if missing and exc.code == 404:
                 return None
-            raise BotError("%s %s returned HTTP %s" % (method, path, exc.code)) from None
+            message = "%s %s returned HTTP %s" % (method, path, exc.code)
+            if method == "POST" and path == "/v2/orders" and exc.code in {400, 401, 403, 422}:
+                try:
+                    error = json.loads(exc.read())
+                    detail = error["message"].lower()
+                    if type(error["code"]) is int and detail and not any(
+                            word in detail for word in ("client_order_id", "client order id", "duplicate", "unique")):
+                        raise OrderRejected(message) from None
+                except (AttributeError, HTTPException, KeyError, OSError, TypeError, ValueError):
+                    pass
+            raise BotError(message) from None
         except (HTTPException, URLError, OSError, ValueError):
             raise BotError("%s %s failed or returned invalid JSON" % (method, path)) from None
 
@@ -410,6 +424,10 @@ class EntryReservations:
         self.pending[symbol] = client_id
         self.save()
 
+    def discard(self, symbol):
+        del self.pending[symbol]
+        self.save()
+
 
 def timestamp(stamp):
     stamp = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), stamp)
@@ -593,7 +611,13 @@ class DailyRun:
             client_id = self.new_id("exit")
             record["exit_client_id"] = client_id
             self.ledger.save()
-            order = self.broker.submit_market_sell(client_id, symbol, qty)
+            try:
+                order = self.broker.submit_market_sell(client_id, symbol, qty)
+            except OrderRejected as exc:
+                record.pop("exit_client_id")
+                self.ledger.save()
+                self.emit("exit_rejected_unprotected", symbol=symbol, reason=str(exc))
+                raise
             record["exit_order_id"] = self.acknowledged(order, client_id)
             self.ledger.save()
             self.emit("submitted_exit", symbol=symbol, qty=qty, reason=reason, client_order_id=client_id)
@@ -675,7 +699,14 @@ class DailyRun:
                           "entry_order_id": None, "stop_order_id": None}
                 self.ledger.positions[symbol] = record
                 self.ledger.save()
-                order = self.broker.submit_oto_buy(client_id, symbol, qty, stop, limit)
+                try:
+                    order = self.broker.submit_oto_buy(client_id, symbol, qty, stop, limit)
+                except OrderRejected as exc:
+                    self.ledger.close(symbol, "entry_rejected")
+                    self.ledger.save()
+                    self.reservations.discard(symbol)
+                    self.emit("entry_rejected", symbol=symbol, reason=str(exc))
+                    continue
                 record["entry_order_id"] = self.acknowledged(order, client_id)
                 self.ledger.save()
                 event = "submitted_entry"
