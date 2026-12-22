@@ -746,7 +746,7 @@ class DailyRun:
                 final_entry = self.ledger.entry_orders[symbol]
                 filled_qty = filled(final_entry)
                 if filled_qty:
-                    available -= filled_qty * number(final_entry["filled_avg_price"])
+                    available -= filled_qty * max(number(final_entry["filled_avg_price"]), limit)
                 if active(final_entry):
                     available -= (number(final_entry["qty"]) - filled_qty) * limit
             else:

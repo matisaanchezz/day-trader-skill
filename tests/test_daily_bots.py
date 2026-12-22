@@ -306,6 +306,30 @@ class DailyBots(unittest.TestCase):
         self.assertEqual([(x["symbol"], x["qty"]) for x in entries], [("MSFT", 38), ("META", 26)])
         self.assertTrue(all(o["status"] == "canceled" for o in self.broker.doc["orders"][-2:]))
 
+    def test_price_improvement_does_not_free_allocated_capital(self):
+        self.broker.doc["orders"].pop()
+        self.broker.doc["quotes"]["META"] = dict(self.broker.doc["quotes"]["MSFT"], ap=485)
+        self.broker.doc["account"]["equity"] = "40000"
+        self.broker.doc["positions"][1]["market_value"] = "5890"
+        submit = self.broker.submit_oto_buy
+
+        def fill_first(client_id, symbol, qty, stop_price, limit_price):
+            order = submit(client_id, symbol, qty, stop_price, limit_price)
+            if symbol == "MSFT":
+                fill_price = Decimal("332")
+                order.update(status="filled", filled_qty=str(qty), filled_avg_price=str(fill_price))
+                order["legs"] = [{"id": client_id + "-stop", "symbol": symbol, "side": "sell",
+                                  "type": "stop", "status": "held", "qty": str(qty), "filled_qty": "0"}]
+                self.broker.doc["positions"].append({"symbol": symbol, "side": "long", "qty": str(qty),
+                                                     "market_value": str(fill_price * qty)})
+            return order
+
+        with patch.object(self.broker, "submit_oto_buy", side_effect=fill_first):
+            ledger = self.run_strategy(Breakout20, paper=True, symbols=("MSFT", "META"))
+        self.assertEqual(ledger.deployed(), Decimal("19666"))
+        self.assertEqual([(x["symbol"], x["qty"]) for x in self.events_for("submitted_entry")], [("MSFT", 41)])
+        self.assertEqual(self.events_for("entry_not_sized"), [{"symbol": "META"}])
+
     def test_previous_same_day_partial_buy_cancels_before_new_entries(self):
         self.broker.partial_fill_on_submit = True
         parent = self.broker.submit_oto_buy("rsi2-partial", "QQQ", 10, Decimal("140"), Decimal("146"))
