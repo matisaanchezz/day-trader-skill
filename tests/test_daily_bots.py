@@ -282,6 +282,13 @@ class DailyBots(unittest.TestCase):
         self.assertEqual(parent["status"], "canceled")
         self.assertEqual(exit_order["qty"], "2")
 
+    def test_full_size_held_stop_on_filled_parent_needs_no_emergency_exit(self):
+        self.broker.doc["orders"][0]["legs"][0]["status"] = "held"
+        self.broker.doc["bars"]["AAPL"][-2].update(c=180, l=179)
+        self.run_strategy(RSI2, paper=True)
+        self.assertNotIn(("cancel", "rsi2-leg"), self.broker.writes)
+        self.assertNotIn(("sell", "AAPL"), self.broker.writes)
+
     def test_previous_same_day_partial_buy_cancels_before_new_entries(self):
         self.broker.partial_fill_on_submit = True
         parent = self.broker.submit_oto_buy("rsi2-partial", "QQQ", 10, Decimal("140"), Decimal("146"))
