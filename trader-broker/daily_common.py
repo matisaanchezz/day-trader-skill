@@ -738,12 +738,19 @@ class DailyRun:
                 event = "submitted_entry"
                 fields["client_order_id"] = client_id
             self.emit(event, **fields)
-            available -= qty * limit
             if self.options.paper:
                 if active(order) and not filled(order):
                     time.sleep(2)
                 self.reconcile()
                 self.exits((symbol,), cancel_remaining=True)
+                final_entry = self.ledger.entry_orders[symbol]
+                filled_qty = filled(final_entry)
+                if filled_qty:
+                    available -= filled_qty * number(final_entry["filled_avg_price"])
+                if active(final_entry):
+                    available -= (number(final_entry["qty"]) - filled_qty) * limit
+            else:
+                available -= qty * limit
 
     def run(self):
         self.load_session()

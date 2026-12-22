@@ -297,6 +297,15 @@ class DailyBots(unittest.TestCase):
                 self.run_strategy(RSI2)
                 self.assertEqual(self.events_for("plan_exit"), [])
 
+    def test_unfilled_canceled_entry_does_not_reduce_next_order_size(self):
+        self.broker.doc["orders"].pop()
+        self.broker.doc["quotes"]["META"] = dict(self.broker.doc["quotes"]["MSFT"], ap=485)
+        self.broker.doc["account"]["cash"] = "13000"
+        self.run_strategy(Breakout20, paper=True, symbols=("MSFT", "META"))
+        entries = self.events_for("submitted_entry")
+        self.assertEqual([(x["symbol"], x["qty"]) for x in entries], [("MSFT", 38), ("META", 26)])
+        self.assertTrue(all(o["status"] == "canceled" for o in self.broker.doc["orders"][-2:]))
+
     def test_previous_same_day_partial_buy_cancels_before_new_entries(self):
         self.broker.partial_fill_on_submit = True
         parent = self.broker.submit_oto_buy("rsi2-partial", "QQQ", 10, Decimal("140"), Decimal("146"))
