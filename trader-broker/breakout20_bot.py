@@ -3,7 +3,7 @@
 
 import sys
 
-from daily_common import highest_close, main, sma
+from daily_common import highest_close, main, number, sma
 
 
 BOT_ID = "breakout20"
@@ -26,7 +26,7 @@ class Breakout20:
     @staticmethod
     def exit_signal(closes):
         average = sma(closes, 20)
-        return "close_below_sma20" if average is not None and closes[-1] < average else None
+        return "close_below_sma20" if average is not None and number(closes[-1]) < average else None
 
     @staticmethod
     def entry_signal(closes):

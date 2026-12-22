@@ -156,7 +156,7 @@ class AlpacaDailyClient:
 
 
 def sma(values, period):
-    return sum(values[-period:]) / period if len(values) >= period else None
+    return sum(map(number, values[-period:])) / period if len(values) >= period else None
 
 
 def wilder(values, period):
@@ -528,7 +528,7 @@ class DailyRun:
                 bar = {k: number(row[k]) for k in ("h", "l", "c")}
                 if not 0 < bar["l"] <= bar["c"] <= bar["h"]:
                     raise BotError("invalid daily OHLC for " + symbol)
-                bars[day] = {k: float(v) for k, v in bar.items()}
+                bars[day] = bar
             self.bars[symbol] = [bars[day] for day in sorted(bars)] if self.as_of in bars else []
         bars = self.bars[symbol]
         return bars, [bar["c"] for bar in bars]
@@ -605,7 +605,7 @@ class DailyRun:
             qty = record["qty"]
             if not self.options.paper:
                 self.emit("plan_exit", symbol=symbol, qty=qty, reason=reason,
-                          close=closes[-1] if closes else None)
+                          close=float(closes[-1]) if closes else None)
                 continue
             if stop and active(stop) and not self.cancel_and_wait(stop):
                 self.emit("stop_cancel_pending", symbol=symbol)
@@ -695,7 +695,7 @@ class DailyRun:
             event = "plan_entry"
             fields = {"symbol": symbol, "qty": qty, "entry_price": str(limit), "stop_price": str(stop),
                       "notional": str(qty * limit), "planned_risk": str(qty * (limit - stop)),
-                      "score": self.strategy.report_score(score)}
+                      "score": float(self.strategy.report_score(score))}
             if self.options.paper:
                 if (any(o["symbol"] == symbol for o in flatten(self.broker.list_orders()))
                         or any(p["symbol"] == symbol for p in self.broker.positions())):

@@ -232,6 +232,15 @@ class DailyBots(unittest.TestCase):
         self.assertIsNone(RSI2.exit_signal([100] * 5))
         self.assertIsNone(Breakout20.exit_signal([100] * 20))
 
+    def test_decimal_moving_average_ties_do_not_trigger_signals(self):
+        self.assertEqual(daily.sma([10.09] * 200, 200), Decimal("10.09"))
+        self.assertIsNone(RSI2.exit_signal([10.09] * 5))
+        self.assertIsNone(Breakout20.exit_signal([10.03] * 20))
+        for bar in self.broker.doc["bars"]["SPY"]:
+            bar.update(c=10.09, l=10, h=11)
+        self.run_strategy(Breakout20)
+        self.assertEqual(self.events_for("market_filter_blocked"), [{"symbol": "SPY"}])
+
     def test_open_quote_required_for_open_sizing(self):
         self.broker.doc["quotes"]["QQQ"]["t"] = "2025-11-18T14:29:59Z"
         self.run_strategy(RSI2)

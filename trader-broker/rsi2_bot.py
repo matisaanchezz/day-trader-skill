@@ -3,7 +3,7 @@
 
 import sys
 
-from daily_common import main, rsi_wilder, sma
+from daily_common import main, number, rsi_wilder, sma
 
 
 BOT_ID = "rsi2"
@@ -25,11 +25,11 @@ class RSI2:
     @staticmethod
     def exit_signal(closes):
         average = sma(closes, 5)
-        return "close_above_sma5" if average is not None and closes[-1] > average else None
+        return "close_above_sma5" if average is not None and number(closes[-1]) > average else None
 
     @staticmethod
     def entry_signal(closes):
-        if len(closes) < 201 or closes[-1] <= sma(closes, 200):
+        if len(closes) < 201 or number(closes[-1]) <= sma(closes, 200):
             return None
         rsi = rsi_wilder(closes)
         return rsi if rsi < 10 else None
