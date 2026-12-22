@@ -244,6 +244,17 @@ class DailyBots(unittest.TestCase):
         self.assertEqual(self.broker.writes, [])
         self.assertEqual(self.events_for("entry_window_closed"), [{}])
 
+    def test_entry_scan_crossing_cutoff_never_submits(self):
+        reservations = daily.EntryReservations()
+        opening = self.broker.clock()
+        cutoff = dict(opening, timestamp="2025-11-18T10:00:00-05:00")
+        with patch.object(self.broker, "clock", side_effect=[opening, cutoff]):
+            ledger = self.run_strategy(RSI2, paper=True, reservations=reservations)
+        self.assertNotIn(("buy", "QQQ"), self.broker.writes)
+        self.assertEqual(self.events_for("entry_window_closed"), [{}])
+        self.assertEqual(reservations.pending, {})
+        self.assertNotIn("QQQ", ledger.positions)
+
     def test_exits_only_own_leg_and_symbol_in_write_path(self):
         self.run_strategy(RSI2, paper=True)
         qqq = self.broker.doc["orders"][-1]

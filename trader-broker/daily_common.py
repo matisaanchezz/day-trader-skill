@@ -506,12 +506,14 @@ class DailyRun:
         self.as_of = max(completed)
         current = next((row for row in sessions if row["date"] == self.today), None)
         self.is_open = clock["is_open"] is True and current is not None
-        if self.is_open:
-            opened = datetime.fromisoformat(self.today + "T" + current["open"])
-            self.opened = opened
-            self.entry_window = opened <= local < opened + timedelta(minutes=30)
-        else:
-            self.entry_window = False
+        self.opened = datetime.fromisoformat(self.today + "T" + current["open"]) if current else None
+        self.entry_window = self.in_entry_window(clock)
+
+    def in_entry_window(self, clock):
+        if clock["is_open"] is not True or self.opened is None:
+            return False
+        local = to_eastern(timestamp(clock["timestamp"]).astimezone(timezone.utc))
+        return self.opened <= local < self.opened + timedelta(minutes=30)
 
     def history(self, symbol):
         if symbol not in self.bars:
@@ -695,9 +697,6 @@ class DailyRun:
                       "notional": str(qty * limit), "planned_risk": str(qty * (limit - stop)),
                       "score": self.strategy.report_score(score)}
             if self.options.paper:
-                if not self.broker.clock()["is_open"]:
-                    self.emit("entry_window_closed")
-                    return
                 if (any(o["symbol"] == symbol for o in flatten(self.broker.list_orders()))
                         or any(p["symbol"] == symbol for p in self.broker.positions())):
                     self.emit("account_symbol_conflict", symbol=symbol)
@@ -709,6 +708,19 @@ class DailyRun:
                           "entry_order_id": None, "stop_order_id": None}
                 self.ledger.positions[symbol] = record
                 self.ledger.save()
+                try:
+                    can_submit = self.in_entry_window(self.broker.clock())
+                except Exception:
+                    del self.ledger.positions[symbol]
+                    self.ledger.save()
+                    self.reservations.discard(symbol)
+                    raise
+                if not can_submit:
+                    del self.ledger.positions[symbol]
+                    self.ledger.save()
+                    self.reservations.discard(symbol)
+                    self.emit("entry_window_closed")
+                    return
                 try:
                     order = self.broker.submit_oto_buy(client_id, symbol, qty, stop, limit)
                 except OrderRejected as exc:
