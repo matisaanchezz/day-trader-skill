@@ -414,8 +414,12 @@ class EntryReservations:
                 continue
             if order["client_order_id"] != client_id or order["symbol"] != symbol or order["side"] != "buy":
                 raise BotError("account entry reservation conflicts with Alpaca for " + symbol)
+            legs = order.get("legs") or []
+            stopped_out = (len(legs) == 1 and legs[0]["side"] == "sell"
+                           and legs[0]["symbol"] == symbol and legs[0]["type"] == "stop"
+                           and legs[0]["status"] == "filled" and filled(legs[0]) == filled(order) > 0)
             if (symbol in held_symbols or symbol in open_symbols
-                    or (not active(order) and not filled(order))):
+                    or (not active(order) and (not filled(order) or stopped_out))):
                 del self.pending[symbol]
         if writable:
             self.save()

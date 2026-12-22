@@ -268,6 +268,26 @@ class DailyBots(unittest.TestCase):
         self.assertEqual(self.events_for("unresolved_account_entries"), [{"symbols": ["MSFT"]}])
         self.assertNotIn(("buy", "MSFT"), self.broker.writes)
 
+    def test_completed_stop_releases_account_reservation(self):
+        reservations = daily.EntryReservations()
+        parent = self.broker.doc["orders"][0]
+        reservations.add("AAPL", parent["client_order_id"])
+        parent["legs"][0].update(status="filled", filled_qty="15")
+        self.broker.doc["positions"].pop(0)
+        self.run_strategy(Breakout20, reservations=reservations)
+        self.assertEqual(reservations.pending, {})
+        self.assertEqual([x["symbol"] for x in self.events_for("plan_entry")], ["MSFT"])
+
+    def test_unexplained_fill_keeps_account_reservation(self):
+        reservations = daily.EntryReservations()
+        parent = self.broker.doc["orders"][0]
+        reservations.add("AAPL", parent["client_order_id"])
+        parent["legs"][0].update(status="canceled", filled_qty="0")
+        self.broker.doc["positions"].pop(0)
+        self.run_strategy(Breakout20, reservations=reservations)
+        self.assertEqual(reservations.pending, {"AAPL": parent["client_order_id"]})
+        self.assertEqual(self.events_for("plan_entry"), [])
+
     def test_rejected_buy_clears_ledger_and_account_reservation(self):
         reservations = daily.EntryReservations()
         with patch.object(self.broker, "submit_oto_buy", side_effect=daily.OrderRejected("invalid stop")):
