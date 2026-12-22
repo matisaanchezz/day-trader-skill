@@ -1,0 +1,20 @@
+[Unit]
+Description=Run RSI2 and Breakout20 on Alpaca Paper
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=day-trader-daily
+Group=day-trader-daily
+StateDirectory=day-trader-daily
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/day-trader-daily
+EnvironmentFile=/etc/day-trader-daily/alpaca.env
+WorkingDirectory=/opt/day-trader-daily
+ExecStart=/usr/bin/python3 -B -u /opt/day-trader-daily/vm/run_daily.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
