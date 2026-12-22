@@ -1,0 +1,303 @@
+"""Unit and deterministic replay tests for the daily swing bots."""
+
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from decimal import Decimal
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from _load import ROOT
+
+
+BROKER = Path(ROOT, "trader-broker")
+FIXTURE = Path(ROOT, "tests", "fixtures", "trader-broker", "daily_replay.json")
+with patch.object(sys, "path", [str(BROKER)] + sys.path):
+    import daily_common as daily
+    from breakout20_bot import Breakout20
+    from rsi2_bot import RSI2
+
+
+class Indicators(unittest.TestCase):
+    def test_sma_and_previous_high(self):
+        self.assertEqual(daily.sma([100, 1, 2, 3], 3), 2)
+        self.assertEqual(daily.highest_close([100, 1, 3, 2, 99], 3), 3)
+        self.assertIsNone(daily.sma([], 2))
+        self.assertIsNone(daily.highest_close([1, 2], 2))
+
+    def test_wilder_rsi(self):
+        self.assertAlmostEqual(daily.rsi_wilder([9, 11, 10, 12]), 85.714285714)
+        self.assertEqual(daily.rsi_wilder([1, 2, 3]), 100)
+        self.assertEqual(daily.rsi_wilder([3, 2, 1]), 0)
+        self.assertEqual(daily.rsi_wilder([2, 2, 2]), 50)
+        self.assertIsNone(daily.rsi_wilder([1, 2]))
+
+    def test_wilder_atr_includes_gaps(self):
+        bars = [{"h": h, "l": l, "c": c} for h, l, c in
+                [(10, 8, 9), (15, 12, 14), (14, 10, 12), (14, 11, 13)]]
+        self.assertIsNone(daily.atr_wilder(bars[:2], 2))
+        self.assertEqual(daily.atr_wilder(bars, 2), 4)
+
+
+class Allocation(unittest.TestCase):
+    def test_use_current_equity_not_cash_and_subtract_deployed(self):
+        account = {"equity": "100000", "cash": "45000", "non_marginable_buying_power": "60000"}
+        self.assertEqual(daily.compute_allocation(account, "0.5", Decimal("10000")), (100000, 50000, 40000))
+        account["equity"] = "120000"
+        self.assertEqual(daily.compute_allocation(account, "0.5", Decimal("0")), (120000, 60000, 45000))
+        account["non_marginable_buying_power"] = "0"
+        self.assertEqual(daily.compute_allocation(account, "0.5", Decimal(0))[-1], 0)
+
+    def test_risk_and_cash_caps(self):
+        self.assertEqual(daily.size_position(100, 97, 5000, 5000), 16)
+        self.assertEqual(daily.size_position(100, 97, 5000, 399), 3)
+        self.assertEqual(daily.size_position(100, 97, 5000, 99), 0)
+        for stop, risk in [(100, ".01"), (0, ".01"), (98, ".01001"), (98, "0"), (98, "NaN")]:
+            with self.subTest(stop=stop, risk=risk), self.assertRaises(daily.BotError):
+                daily.size_position(100, stop, 5000, 5000, risk)
+
+
+class Client(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"APCA_API_KEY_ID": "test", "APCA_API_SECRET_KEY": "test"}, clear=True)
+        self.addCleanup(env.stop)
+        env.start()
+
+    def test_refuse_live_or_malformed_host(self):
+        for host in ("", "https://api.alpaca.markets", daily.PAPER + ":443", daily.PAPER + "?@example.com"):
+            with self.subTest(host=host), patch.dict(os.environ, {"APCA_API_BASE_URL": host}):
+                with self.assertRaisesRegex(daily.BotError, "APCA_API_BASE_URL"):
+                    daily.AlpacaDailyClient()
+        with patch.dict(os.environ, {"APCA_API_BASE_URL": daily.PAPER + "/"}):
+            broker = daily.AlpacaDailyClient(paper=True, dry_run=False)
+            with self.assertRaisesRegex(daily.BotError, "unsupported Alpaca host"):
+                broker.request("https://api.alpaca.markets", "/v2/orders", method="POST")
+            with self.assertRaisesRegex(daily.BotError, "writes require"):
+                broker.request(daily.DATA, "/v2/orders", method="POST")
+
+    def test_dry_run_writes_never_reach_http(self):
+        for paper, dry_run in [(True, True), (False, False), (False, True)]:
+            broker = daily.AlpacaDailyClient(paper=paper, dry_run=dry_run)
+            broker.opener = Mock()
+            for fn, args in [(broker.submit_oto_buy, ("id", "SPY", 3, 40, 50)),
+                             (broker.submit_market_sell, ("id", "SPY", 3)), (broker.cancel, ("id",))]:
+                with self.assertRaisesRegex(daily.BotError, "writes require"):
+                    fn(*args)
+            broker.opener.open.assert_not_called()
+        self.assertIsNone(daily.NoRedirect().redirect_request(None, None, 302, "", {}, "https://other.example"))
+
+    def test_oto_payload_has_gtc_stop_and_caps_fill_price(self):
+        broker = daily.AlpacaDailyClient(paper=True, dry_run=False)
+        broker.request = Mock()
+        broker.submit_oto_buy("rsi2-test", "QQQ", 3, Decimal("90.21"), Decimal("92.30"))
+        broker.request.assert_called_once_with(daily.PAPER, "/v2/orders", method="POST",
+                                              payload={"client_order_id": "rsi2-test", "side": "buy",
+                                                       "symbol": "QQQ", "qty": "3", "order_class": "oto",
+                                                       "time_in_force": "gtc", "type": "limit",
+                                                       "limit_price": "92.30", "stop_loss": {"stop_price": "90.21"}})
+
+    def test_daily_bars_pages_use_split_adjustment_and_configured_feed(self):
+        broker = daily.AlpacaDailyClient(feed="sip")
+        calls = []
+
+        def respond(host, path, params):
+            calls.append((host, path, dict(params)))
+            return {"bars": [len(calls)], "next_page_token": "next" if len(calls) == 1 else None}
+
+        broker.request = respond
+        self.assertEqual(broker.daily_bars("BRK.B", "2024-01-01", "2024-12-31"), [1, 2])
+        self.assertEqual(calls[0], (daily.DATA, "/v2/stocks/BRK.B/bars",
+                                   {"timeframe": "1Day", "adjustment": "split", "feed": "sip",
+                                    "start": "2024-01-01", "end": "2024-12-31"}))
+        self.assertEqual(calls[1][2]["page_token"], "next")
+
+
+class MutableBroker(daily.ReplayBroker):
+    def __init__(self, doc):
+        super().__init__(doc)
+        self.writes = []
+        self.stop_wins_race = False
+
+    def submit_oto_buy(self, client_id, symbol, qty, stop_price, limit_price):
+        order = {"id": client_id, "client_order_id": client_id, "symbol": symbol, "side": "buy",
+                 "type": "limit", "limit_price": str(limit_price), "status": "new",
+                 "qty": str(qty), "filled_qty": "0", "submitted_at": self.doc["clock"]["timestamp"]}
+        self.doc["orders"].append(order)
+        self.writes.append(("buy", symbol))
+        return order
+
+    def submit_market_sell(self, client_id, symbol, qty):
+        self.writes.append(("sell", symbol))
+        order = {"id": client_id, "client_order_id": client_id, "symbol": symbol, "side": "sell",
+                 "status": "new", "qty": str(qty), "filled_qty": "0",
+                 "submitted_at": self.doc["clock"]["timestamp"]}
+        self.doc["orders"].append(order)
+        return order
+
+    def cancel(self, order_id):
+        order = self.lookup(None, order_id)
+        self.writes.append(("cancel", order_id))
+        order["status"] = "canceled"
+        if self.stop_wins_race:
+            order.update(status="filled", filled_qty=order["qty"])
+            self.doc["positions"] = [p for p in self.positions() if p["symbol"] != order["symbol"]]
+
+
+class DailyBots(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+
+    def setUp(self):
+        self.broker = MutableBroker(deepcopy(self.fixture))
+        self.events = []
+
+    def run_strategy(self, strategy, paper=False, symbols=None, reservations=None):
+        ledger = self.ledger(strategy)
+        options = SimpleNamespace(paper=paper, symbols=symbols or strategy.universe,
+                                  allocation_pct=Decimal(".50"), risk_pct=Decimal(".01"))
+        runner = daily.DailyRun(self.broker, ledger, reservations or daily.EntryReservations(),
+                                strategy, options, lambda event, **fields: self.events.append((event, fields)))
+        runner.run()
+        return ledger
+
+    def ledger(self, strategy):
+        return daily.BotLedger(None, strategy.bot_id, strategy.prefix,
+                               seed=deepcopy(self.fixture["ledgers"][strategy.bot_id]))
+
+    def events_for(self, event):
+        return [fields for name, fields in self.events if name == event]
+
+    def test_rsi2_entry_exit_and_shared_account_collision(self):
+        self.run_strategy(RSI2)
+        self.assertEqual(self.broker.writes, [])
+        self.assertEqual([x["symbol"] for x in self.events_for("plan_exit")], ["AAPL"])
+        [entry] = self.events_for("plan_entry")
+        self.assertEqual(entry["symbol"], "QQQ")
+        self.assertEqual(entry["entry_price"], "146.75")
+        self.assertLess(entry["score"], 10)
+        self.assertLessEqual(Decimal(entry["planned_risk"]), 500)
+
+    def test_breakout_exit_and_ignores_held_and_pending_symbols(self):
+        self.run_strategy(Breakout20)
+        self.assertEqual(self.broker.writes, [])
+        self.assertEqual([x["symbol"] for x in self.events_for("plan_exit")], ["NVDA"])
+        [entry] = self.events_for("plan_entry")
+        self.assertEqual(entry["symbol"], "MSFT")
+        self.assertGreater(entry["score"], 0)
+        self.assertLessEqual(Decimal(entry["planned_risk"]), 500)
+
+    def test_breakout_market_filter_blocks_entries_but_not_exits(self):
+        self.broker.doc["bars"]["SPY"][-2].update(c=100, l=99, h=101)
+        self.run_strategy(Breakout20)
+        self.assertEqual(self.events_for("market_filter_blocked"), [{"symbol": "SPY"}])
+        self.assertEqual(len(self.events_for("plan_exit")), 1)
+        self.assertEqual(self.events_for("plan_entry"), [])
+
+    def test_empty_or_stale_history_and_strict_thresholds(self):
+        self.broker.doc["bars"]["QQQ"].pop(-2)
+        self.run_strategy(RSI2)
+        self.assertEqual(self.events_for("plan_entry"), [])
+        self.assertIsNone(RSI2.entry_signal([100] * 200 + [99]))
+        self.assertIsNone(RSI2.entry_signal([100] * 200 + [110]))
+        self.assertIsNone(Breakout20.entry_signal([120] * 21))
+        self.assertIsNone(RSI2.exit_signal([100] * 5))
+        self.assertIsNone(Breakout20.exit_signal([100] * 20))
+
+    def test_open_quote_required_for_open_sizing(self):
+        self.broker.doc["quotes"]["QQQ"]["t"] = "2025-11-18T14:29:59Z"
+        self.run_strategy(RSI2)
+        self.assertEqual(self.events_for("missing_open_quote"), [{"symbol": "QQQ"}])
+        self.assertEqual(self.events_for("plan_entry"), [])
+
+    def test_before_open_no_order_writes(self):
+        self.broker.doc["clock"].update(is_open=False, timestamp="2025-11-18T08:59:00-05:00")
+        self.run_strategy(RSI2, paper=True)
+        self.assertEqual(self.broker.writes, [])
+        self.assertEqual(self.events_for("entry_window_closed"), [{}])
+
+    def test_exits_only_own_leg_and_symbol_in_write_path(self):
+        self.run_strategy(RSI2, paper=True)
+        self.assertEqual(self.broker.writes, [("cancel", "rsi2-leg"), ("sell", "AAPL"), ("buy", "QQQ")])
+        self.run_strategy(Breakout20, paper=True, symbols=("META", "NVDA", "AAPL", "MSFT"))
+        self.assertEqual(self.broker.writes[-3:],
+                         [("cancel", "breakout20-leg"), ("sell", "NVDA"), ("buy", "MSFT")])
+
+    def test_stop_fill_before_cancel_ack_prevents_oversell(self):
+        self.broker.stop_wins_race = True
+        ledger = self.run_strategy(RSI2, paper=True)
+        self.assertNotIn(("sell", "AAPL"), self.broker.writes)
+        self.assertEqual(ledger.state["closed"][0]["reason"], "stopped_out")
+
+    def test_foreign_same_symbol_order_prevents_cancellation_or_sell(self):
+        self.broker.doc["orders"][-1]["symbol"] = "AAPL"
+        with self.assertRaisesRegex(daily.BotError, "foreign open orders"):
+            self.run_strategy(RSI2, paper=True)
+        self.assertEqual(self.broker.writes, [])
+
+    def test_quantity_mismatch_aborts_without_writes(self):
+        self.broker.doc["positions"][0]["qty"] = "16"
+        with self.assertRaisesRegex(daily.BotError, "exclusive owned quantity"):
+            self.run_strategy(RSI2, paper=True)
+        self.assertEqual(self.broker.writes, [])
+
+    def test_unknown_submission_blocks_the_other_bot(self):
+        reservations = daily.EntryReservations()
+        reservations.add("MSFT", "rsi2-lost-ack")
+        self.run_strategy(Breakout20, paper=True, reservations=reservations)
+        self.assertEqual(self.events_for("unresolved_account_entries"), [{"symbols": ["MSFT"]}])
+        self.assertNotIn(("buy", "MSFT"), self.broker.writes)
+
+    def test_ledger_permissions_binding_and_lock(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "ledger.json"
+            ledger = daily.BotLedger(path, RSI2.bot_id, RSI2.prefix)
+            ledger.reconcile(self.broker)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaisesRegex(daily.BotError, "does not belong"):
+                daily.BotLedger(path, Breakout20.bot_id, Breakout20.prefix)
+            self.broker.doc["account"]["id"] = "different-paper-account"
+            with self.assertRaisesRegex(daily.BotError, "different paper account"):
+                ledger.reconcile(self.broker)
+            other = daily.BotLedger(root / "other.json", RSI2.bot_id, RSI2.prefix)
+            self.assertEqual(other.reconcile(self.broker)[0]["id"], "different-paper-account")
+            lock = root / "shared.lock"
+            with daily.file_lock(lock), self.assertRaisesRegex(daily.BotError, "another daily bot"):
+                with daily.file_lock(lock):
+                    self.fail("the same account lock was acquired twice")
+
+    def test_cli_replays_are_read_only_even_with_paper_flag(self):
+        env = {key: value for key, value in os.environ.items() if not key.startswith("APCA_API_")}
+        for name, entry, exit_ in [("rsi2", "QQQ", "AAPL"), ("breakout20", "MSFT", "NVDA")]:
+            with self.subTest(bot=name):
+                result = subprocess.run([sys.executable, str(BROKER / (name + "_bot.py")),
+                                         "--replay", str(FIXTURE), "--paper", "--dry-run", "--json",
+                                         "--allocation-pct", "0.25"], env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                events = {doc["event"]: doc for doc in map(json.loads, result.stdout.splitlines())}
+                self.assertEqual(events["allocation"]["allocated_capital"], "25000.0000")
+                self.assertEqual(events["plan_entry"]["symbol"], entry)
+                self.assertEqual(events["plan_exit"]["symbol"], exit_)
+                self.assertFalse(any(key.startswith("submitted") for key in events))
+
+    def test_invalid_cli_allocation_fails_before_network(self):
+        with patch.dict(os.environ, {}, clear=True), redirect_stderr(StringIO()) as err:
+            self.assertEqual(daily.main(RSI2, ["--allocation-pct", "1.01"]), 1)
+        self.assertIn("allocation-pct", err.getvalue())
+
+    def test_live_cli_dry_run_passes_read_only_mode(self):
+        with TemporaryDirectory() as home, patch.dict(os.environ, {}, clear=True):
+            with patch.object(daily, "AlpacaDailyClient", return_value=self.broker) as factory:
+                with patch.object(Path, "home", return_value=Path(home)), redirect_stdout(StringIO()):
+                    self.assertEqual(daily.main(RSI2, ["--paper", "--dry-run", "--symbols", "QQQ"]), 0)
+                factory.assert_called_once_with("iex", paper=False, dry_run=True)
+                self.assertEqual(self.broker.writes, [])
+                self.assertEqual(list(Path(home).iterdir()), [])
