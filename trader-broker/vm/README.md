@@ -1,5 +1,19 @@
 # RSI2 y Breakout20 en una VM Ubuntu
 
+## Crear la VM en Oracle Cloud Always Free
+
+1. Crea una cuenta en [Oracle Cloud Free Tier](https://www.oracle.com/cloud/free/) y entra en la consola.
+2. Ve a **Compute > Instances > Create instance** en la región principal de tu cuenta.
+3. Elige una imagen Ubuntu 22.04 o 24.04 compatible con el tipo de VM.
+4. Selecciona un tipo marcado **Always Free eligible**, por ejemplo `VM.Standard.E2.1.Micro` o `VM.Standard.A1.Flex` (Ampere A1),
+   según la capacidad disponible y dentro de los límites de Always Free.
+5. Agrega tu clave SSH pública al crear la instancia. Para conectarte directamente, asígnale una IP pública y limita el acceso SSH (TCP 22) a tu IP.
+   Los bots no necesitan puertos entrantes: solo hacen conexiones HTTPS salientes.
+6. Conéctate con `ssh ubuntu@IP` (reemplaza `IP` por la IP pública de la VM).
+7. Ejecuta `sudo apt update` y, si hace falta, `sudo apt install git`.
+8. Ejecuta `git clone https://github.com/matisaanchezz/day-trader-skill.git` y `cd day-trader-skill`.
+   Continúa con los pasos de instalación de abajo.
+
 En una VM propia (por ejemplo, Oracle Cloud Always Free), el timer ejecuta
 RSI2 y Breakout20 en ese orden, de lunes a viernes a las **09:32 de Nueva York**
 (con cambio automático de horario). No recupera ejecuciones perdidas cuando
