@@ -20,6 +20,48 @@ el repo. El instalador habilita el timer y conserva la configuración al
 reinstalar. El archivo es de root con permisos `0600`. La dirección debe
 seguir siendo `https://paper-api.alpaca.markets`.
 
+## Migrar desde otra instalación
+
+Si ya corrías los bots con la misma cuenta Paper, mantén la VM en
+`dry-run` mientras migras. Deshabilita la programación anterior y comprueba
+que no quede ningún bot ejecutándose antes de copiar el estado. Los bots no
+adoptan posiciones de Alpaca sin su registro local: si se pierde ese estado,
+la VM no evaluará las salidas de esas posiciones.
+
+En el equipo anterior, busca `rsi2.json`, `breakout20.json` y, si existe,
+`entry-reservations.json` en
+`$HOME/.local/state/day-trader-skill/<ID_DE_CUENTA>`, usando el `HOME` del
+usuario que ejecutaba los bots. El ID es el campo `id` de la cuenta Paper de
+Alpaca. Si usabas `--state`, toma el registro del bot de esa ruta en lugar
+de la predeterminada; las reservas siguen en el directorio de la cuenta.
+
+Haz una copia de respaldo y transfiere esos JSON a un directorio privado
+de la VM. Usa los nombres de abajo para los registros de cada bot y no
+copies los archivos de lock. Ajusta las dos primeras variables:
+
+```bash
+account_id='ID_DE_CUENTA'
+src="$HOME/migracion/$account_id"
+state_home=/var/lib/day-trader-daily
+dst="$state_home/.local/state/day-trader-skill/$account_id"
+
+sudo install -d -o day-trader-daily -g day-trader-daily -m 0700 \
+    "$state_home" "$state_home/.local" "$state_home/.local/state" \
+    "$state_home/.local/state/day-trader-skill" "$dst"
+for file in rsi2.json breakout20.json entry-reservations.json; do
+    if [ -f "$src/$file" ]; then
+        sudo install -o day-trader-daily -g day-trader-daily -m 0600 "$src/$file" "$dst/$file"
+    fi
+done
+```
+
+Si la VM ya tiene estado en ese destino, respáldalo y revisa las diferencias
+antes de sobrescribirlo. Confirma que no falten registros de posiciones u
+órdenes de los bots en la cuenta Paper. Si falta alguno, concilia la cuenta
+antes de habilitar `paper`. No vuelvas a activar el runner anterior.
+
+## Validar y habilitar
+
 Con `DAILY_BOTS_MODE=dry-run` (valor inicial), prueba durante la sesión:
 
 ```sh
