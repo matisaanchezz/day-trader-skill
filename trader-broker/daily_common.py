@@ -562,18 +562,23 @@ class DailyRun:
                 return True
         return False
 
-    def exits(self):
-        for symbol in sorted(self.ledger.positions):
+    def exits(self, symbols=None, cancel_remaining=False):
+        for symbol in sorted(self.ledger.positions if symbols is None else symbols):
+            if symbol not in self.ledger.positions:
+                continue
             record = self.ledger.positions[symbol]
             entry = self.ledger.entry_orders[symbol]
             stop = self.ledger.stop_orders.get(symbol)
             if active(entry):
-                if record["entry_date"] < self.today:
+                if record["entry_date"] < self.today or filled(entry) or cancel_remaining:
                     self.ledger.verify_exclusive(self.broker, symbol)
-                    self.emit("cancel_stale_entry" if self.options.paper else "plan_cancel_stale_entry",
-                              symbol=symbol, client_order_id=entry["client_order_id"])
+                    reason = ("partial_fill" if filled(entry) else "stale_entry"
+                              if record["entry_date"] < self.today else "entry_not_filled")
+                    self.emit("cancel_entry" if self.options.paper else "plan_cancel_entry",
+                              symbol=symbol, client_order_id=entry["client_order_id"], reason=reason)
                     if self.options.paper:
-                        self.cancel_and_wait(entry)
+                        if not self.cancel_and_wait(entry):
+                            raise BotError("entry cancellation remains pending for " + symbol)
                         self.reconcile()
                 if symbol not in self.ledger.positions or active(self.ledger.entry_orders[symbol]):
                     continue
@@ -581,7 +586,8 @@ class DailyRun:
             if not self.is_open and self.options.paper:
                 continue
             bars, closes = self.history(symbol)
-            protective = stop is not None and active(stop)
+            protective = (stop is not None and stop["status"] in {"new", "partially_filled", "accepted"}
+                          and number(stop["qty"]) - filled(stop) == number(record["qty"]))
             reason = self.strategy.exit_signal(closes) if protective else "missing_protective_stop"
             if not reason:
                 continue
@@ -599,7 +605,7 @@ class DailyRun:
                 self.emit("plan_exit", symbol=symbol, qty=qty, reason=reason,
                           close=closes[-1] if closes else None)
                 continue
-            if protective and not self.cancel_and_wait(stop):
+            if stop and active(stop) and not self.cancel_and_wait(stop):
                 self.emit("stop_cancel_pending", symbol=symbol)
                 continue
             # A stop can fill while cancellation is pending. Re-read holdings
@@ -717,6 +723,11 @@ class DailyRun:
                 fields["client_order_id"] = client_id
             self.emit(event, **fields)
             available -= qty * limit
+            if self.options.paper:
+                if active(order) and not filled(order):
+                    time.sleep(2)
+                self.reconcile()
+                self.exits((symbol,), cancel_remaining=True)
 
     def run(self):
         self.load_session()

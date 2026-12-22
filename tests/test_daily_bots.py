@@ -137,6 +137,7 @@ class MutableBroker(daily.ReplayBroker):
         super().__init__(doc)
         self.writes = []
         self.stop_wins_race = False
+        self.partial_fill_on_submit = False
 
     def submit_oto_buy(self, client_id, symbol, qty, stop_price, limit_price):
         order = {"id": client_id, "client_order_id": client_id, "symbol": symbol, "side": "buy",
@@ -144,6 +145,10 @@ class MutableBroker(daily.ReplayBroker):
                  "qty": str(qty), "filled_qty": "0", "submitted_at": self.doc["clock"]["timestamp"]}
         self.doc["orders"].append(order)
         self.writes.append(("buy", symbol))
+        if self.partial_fill_on_submit:
+            order.update(status="partially_filled", filled_qty="2", filled_avg_price=str(limit_price))
+            self.doc["positions"].append({"symbol": symbol, "qty": "2", "side": "long",
+                                          "market_value": str(2 * limit_price)})
         return order
 
     def submit_market_sell(self, client_id, symbol, qty):
@@ -158,7 +163,7 @@ class MutableBroker(daily.ReplayBroker):
         order = self.lookup(None, order_id)
         self.writes.append(("cancel", order_id))
         order["status"] = "canceled"
-        if self.stop_wins_race:
+        if self.stop_wins_race and order["side"] == "sell":
             order.update(status="filled", filled_qty=order["qty"])
             self.doc["positions"] = [p for p in self.positions() if p["symbol"] != order["symbol"]]
 
@@ -171,6 +176,9 @@ class DailyBots(unittest.TestCase):
     def setUp(self):
         self.broker = MutableBroker(deepcopy(self.fixture))
         self.events = []
+        sleep = patch.object(daily.time, "sleep")
+        sleep.start()
+        self.addCleanup(sleep.stop)
 
     def run_strategy(self, strategy, paper=False, symbols=None, reservations=None):
         ledger = self.ledger(strategy)
@@ -238,10 +246,32 @@ class DailyBots(unittest.TestCase):
 
     def test_exits_only_own_leg_and_symbol_in_write_path(self):
         self.run_strategy(RSI2, paper=True)
-        self.assertEqual(self.broker.writes, [("cancel", "rsi2-leg"), ("sell", "AAPL"), ("buy", "QQQ")])
+        qqq = self.broker.doc["orders"][-1]
+        self.assertEqual(self.broker.writes,
+                         [("cancel", "rsi2-leg"), ("sell", "AAPL"), ("buy", "QQQ"), ("cancel", qqq["id"])])
         self.run_strategy(Breakout20, paper=True, symbols=("META", "NVDA", "AAPL", "MSFT"))
-        self.assertEqual(self.broker.writes[-3:],
-                         [("cancel", "breakout20-leg"), ("sell", "NVDA"), ("buy", "MSFT")])
+        msft = self.broker.doc["orders"][-1]
+        self.assertEqual(self.broker.writes[-4:],
+                         [("cancel", "breakout20-leg"), ("sell", "NVDA"), ("buy", "MSFT"), ("cancel", msft["id"])])
+
+    def test_new_partial_buy_cancels_remainder_and_sells_only_filled_shares(self):
+        self.broker.partial_fill_on_submit = True
+        self.run_strategy(RSI2, paper=True)
+        parent, exit_order = self.broker.doc["orders"][-2:]
+        self.assertEqual(self.broker.writes[-3:], [("buy", "QQQ"), ("cancel", parent["id"]), ("sell", "QQQ")])
+        self.assertEqual(parent["status"], "canceled")
+        self.assertEqual(exit_order["qty"], "2")
+
+    def test_previous_same_day_partial_buy_cancels_before_new_entries(self):
+        self.broker.partial_fill_on_submit = True
+        parent = self.broker.submit_oto_buy("rsi2-partial", "QQQ", 10, Decimal("140"), Decimal("146"))
+        self.fixture = deepcopy(self.fixture)
+        self.fixture["ledgers"]["rsi2"]["positions"]["QQQ"] = {
+            "entry_client_id": parent["client_order_id"], "entry_date": "2025-11-18",
+            "entry_price": "146", "stop_price": "140", "qty": "2"}
+        self.run_strategy(RSI2, paper=True)
+        self.assertIn(("cancel", parent["id"]), self.broker.writes)
+        self.assertIn(("sell", "QQQ"), self.broker.writes)
 
     def test_stop_fill_before_cancel_ack_prevents_oversell(self):
         self.broker.stop_wins_race = True
