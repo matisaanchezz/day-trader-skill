@@ -170,8 +170,8 @@ def wilder(values, period):
 
 def rsi_wilder(closes, period=2):
     changes = [curr - prev for prev, curr in zip(closes, closes[1:])]
-    gain = wilder([max(x, 0) for x in changes], period)
-    loss = wilder([max(-x, 0) for x in changes], period)
+    gain = wilder([max(x, x * 0) for x in changes], period)
+    loss = wilder([max(-x, x * 0) for x in changes], period)
     if gain is None:
         return None
     if not loss:
