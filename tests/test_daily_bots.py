@@ -289,6 +289,14 @@ class DailyBots(unittest.TestCase):
         self.assertNotIn(("cancel", "rsi2-leg"), self.broker.writes)
         self.assertNotIn(("sell", "AAPL"), self.broker.writes)
 
+    def test_strategy_exit_requires_a_close_after_entry_date(self):
+        for entry_date in ("2025-11-17", "2025-11-18"):
+            with self.subTest(entry_date=entry_date):
+                self.fixture = deepcopy(self.fixture)
+                self.fixture["ledgers"]["rsi2"]["positions"]["AAPL"]["entry_date"] = entry_date
+                self.run_strategy(RSI2)
+                self.assertEqual(self.events_for("plan_exit"), [])
+
     def test_previous_same_day_partial_buy_cancels_before_new_entries(self):
         self.broker.partial_fill_on_submit = True
         parent = self.broker.submit_oto_buy("rsi2-partial", "QQQ", 10, Decimal("140"), Decimal("146"))

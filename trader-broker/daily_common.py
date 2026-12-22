@@ -587,11 +587,13 @@ class DailyRun:
                 stop = self.ledger.stop_orders.get(symbol)
             if not self.is_open and self.options.paper:
                 continue
-            bars, closes = self.history(symbol)
             protective = (stop is not None
                           and (stop["status"] in {"new", "partially_filled", "accepted"}
                                or (stop["status"] == "held" and entry["status"] == "filled"))
                           and number(stop["qty"]) - filled(stop) == number(record["qty"]))
+            if protective and self.as_of <= record["entry_date"]:
+                continue
+            _, closes = self.history(symbol)
             reason = self.strategy.exit_signal(closes) if protective else "missing_protective_stop"
             if not reason:
                 continue
