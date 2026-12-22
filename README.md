@@ -176,6 +176,9 @@ outstanding planned risk are capped at 3% per New York session
 ($100 per trade and $300 per session on a $10,000 budget). See
 [paper loop setup and safety](trader-broker/SKILL.md#standalone-alpaca-paper-loop).
 
+**Daily bots on a Linux VM.** Run RSI2 and Breakout20 on Alpaca Paper at
+09:32 New York time with the [VM and systemd setup](trader-broker/vm/README.md).
+
 **Paper first.** `"paper": true` is the default in `config.example.json`, and
 Alpaca's MCP server defaults to its paper account. Keys live in environment
 variables, never in the chat.

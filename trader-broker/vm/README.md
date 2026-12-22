@@ -1,0 +1,59 @@
+# RSI2 y Breakout20 en una VM Ubuntu
+
+En una VM propia (por ejemplo, Oracle Cloud Always Free), el timer ejecuta
+RSI2 y Breakout20 en ese orden, de lunes a viernes a las **09:32 de Nueva York**
+(con cambio automático de horario). No recupera ejecuciones perdidas cuando
+la VM está apagada. Si el reloj de Alpaca indica que el mercado está cerrado,
+por ejemplo en un feriado, no ejecuta los bots.
+
+Desde la raíz del repositorio en Ubuntu con systemd:
+
+```sh
+sudo apt-get install python3 tzdata
+sudo bash trader-broker/vm/install.sh
+sudoedit /etc/day-trader-daily/alpaca.env
+```
+
+Usa las claves de una cuenta **Alpaca Paper** dedicada en
+`APCA_API_KEY_ID` y `APCA_API_SECRET_KEY`. No las pegues en la terminal ni en
+el repo. El instalador habilita el timer y conserva la configuración al
+reinstalar. El archivo es de root con permisos `0600`. La dirección debe
+seguir siendo `https://paper-api.alpaca.markets`.
+
+Con `DAILY_BOTS_MODE=dry-run` (valor inicial), prueba durante la sesión:
+
+```sh
+sudo systemctl start day-trader-daily.service
+sudo journalctl -u day-trader-daily.service -n 60 --no-pager
+systemctl list-timers day-trader-daily.timer
+```
+
+Busca el inicio y fin de los dos bots en el journal. Con el mercado cerrado
+solo se comprueba el reloj. Para probar ambos sin claves, red ni órdenes:
+
+```sh
+HOME="$(mktemp -d)" python3 -B trader-broker/vm/run_daily.py --replay tests/fixtures/trader-broker/daily_replay.json
+```
+
+Cuando quieras habilitar órdenes **simuladas**, cambia `DAILY_BOTS_MODE` a
+`paper` en el mismo archivo. Cada bot recibe por defecto una asignación
+del 50% del equity (`RSI2_ALLOCATION_PCT=0.50`,
+`BREAKOUT20_ALLOCATION_PCT=0.50`). Los valores son fracciones mayores que 0
+y de hasta 1. El servicio lee la configuración al comenzar, sin recargar
+systemd. Conserva el estado de ambos bots en `/var/lib/day-trader-daily`.
+Si falla el primero, el segundo no arranca; revisa el journal antes de
+reintentar. El horario de entrada de los bots sigue limitado por el reloj
+de mercado, incluso si inicias el servicio manualmente.
+
+Para pausar, desactiva el timer con
+`sudo systemctl disable --now day-trader-daily.timer`. Si ya se ejecutó el
+servicio alguna vez, también puedes crear el interruptor con
+`sudo touch /var/lib/day-trader-daily/STOP` y quitarlo para reanudar. El
+interruptor se verifica antes de cada bot: no interrumpe uno ya iniciado
+ni modifica órdenes o posiciones existentes.
+
+**Live no está habilitado.** Cambiar las claves o la URL hoy no activa
+órdenes reales; el código rechaza el endpoint Live. Tras una habilitación
+explícita en una versión futura, la configuración de Alpaca se actualizaría
+en el mismo archivo de la VM, sin cambiar el timer ni reinstalar por cada
+rotación de claves.

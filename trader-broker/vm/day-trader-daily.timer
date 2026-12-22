@@ -1,0 +1,10 @@
+[Unit]
+Description=Run daily trading bots at 09:32 New York time on weekdays
+
+[Timer]
+OnCalendar=Mon..Fri 09:32 America/New_York
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
