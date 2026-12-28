@@ -543,7 +543,7 @@ class DailyRun:
     def new_id(self, role):
         return "%s%s-%s" % (self.ledger.prefix, role, uuid4().hex)
 
-    def entry_price(self, symbol, previous_close):
+    def entry_price(self, symbol, previous_close, stop):
         if not self.entry_window:
             return number(previous_close).quantize(CENT, rounding=ROUND_DOWN)
         quote_ = self.broker.latest_quote(symbol)
@@ -551,6 +551,8 @@ class DailyRun:
             local = to_eastern(timestamp(quote_["t"]).astimezone(timezone.utc))
             ask = number(quote_["ap"])
             if local >= self.opened and ask > 0:
+                if ask <= stop:
+                    return None
                 return (ask * (1 + ENTRY_BUFFER)).quantize(CENT, rounding=ROUND_UP)
         self.emit("missing_open_quote", symbol=symbol)
         return None
@@ -701,7 +703,7 @@ class DailyRun:
             candidates.append((score, symbol, closes[-1], stop))
 
         for score, symbol, close, stop in sorted(candidates):
-            limit = self.entry_price(symbol, close)
+            limit = self.entry_price(symbol, close, stop)
             if limit is None or limit <= stop:
                 continue
             qty = size_position(limit, stop, allocated, available, self.options.risk_pct)

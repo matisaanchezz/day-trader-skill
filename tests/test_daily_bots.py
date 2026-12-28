@@ -256,6 +256,14 @@ class DailyBots(unittest.TestCase):
         self.assertEqual(entry["qty"], daily.size_position(limit, stop, 50000, 50000))
         self.assertLessEqual(entry["qty"] * (limit - stop), 500)
 
+    def test_ask_at_or_below_stop_is_rejected_despite_the_buffer(self):
+        for ask in (142.03, 141.90):
+            with self.subTest(ask=ask):
+                self.broker.doc["quotes"]["QQQ"]["ap"] = ask
+                self.run_strategy(RSI2, paper=True, symbols=("QQQ",))
+                self.assertNotIn(("buy", "QQQ"), self.broker.writes)
+                self.assertEqual(self.events_for("submitted_entry"), [])
+
     def fill_on_poll(self, polls, error_first=False):
         lookup = self.broker.lookup
         seen = []
