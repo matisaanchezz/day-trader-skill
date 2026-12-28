@@ -26,6 +26,8 @@ DATA = "https://data.alpaca.markets"
 TERMINAL = {"filled", "canceled", "expired", "rejected", "replaced"}
 CENT = Decimal("0.01")
 SYMBOL = re.compile(r"[A-Z]{1,5}(?:\.[A-Z])?")
+ENTRY_BUFFER = Decimal("0.001")
+FILL_WAIT_SECONDS = 30
 
 
 class BotError(Exception):
@@ -541,7 +543,7 @@ class DailyRun:
     def new_id(self, role):
         return "%s%s-%s" % (self.ledger.prefix, role, uuid4().hex)
 
-    def entry_price(self, symbol, previous_close):
+    def entry_price(self, symbol, previous_close, stop):
         if not self.entry_window:
             return number(previous_close).quantize(CENT, rounding=ROUND_DOWN)
         quote_ = self.broker.latest_quote(symbol)
@@ -549,9 +551,23 @@ class DailyRun:
             local = to_eastern(timestamp(quote_["t"]).astimezone(timezone.utc))
             ask = number(quote_["ap"])
             if local >= self.opened and ask > 0:
-                return ask.quantize(CENT, rounding=ROUND_UP)
+                if ask <= stop:
+                    return None
+                return (ask * (1 + ENTRY_BUFFER)).quantize(CENT, rounding=ROUND_UP)
         self.emit("missing_open_quote", symbol=symbol)
         return None
+
+    def wait_for_fill(self, order):
+        deadline = time.monotonic() + FILL_WAIT_SECONDS
+        while active(order):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(1, remaining))
+            try:
+                order = self.broker.lookup(order["client_order_id"], order["id"]) or order
+            except BotError:
+                pass
 
     def cancel_and_wait(self, order):
         if order["status"] != "pending_cancel":
@@ -689,7 +705,7 @@ class DailyRun:
             candidates.append((score, symbol, closes[-1], stop))
 
         for score, symbol, close, stop in sorted(candidates):
-            limit = self.entry_price(symbol, close)
+            limit = self.entry_price(symbol, close, stop)
             if limit is None or limit <= stop:
                 continue
             qty = size_position(limit, stop, allocated, available, self.options.risk_pct)
@@ -739,8 +755,7 @@ class DailyRun:
                 fields["client_order_id"] = client_id
             self.emit(event, **fields)
             if self.options.paper:
-                if active(order) and not filled(order):
-                    time.sleep(2)
+                self.wait_for_fill(order)
                 self.reconcile()
                 self.exits((symbol,), cancel_remaining=True)
                 final_entry = self.ledger.entry_orders[symbol]
