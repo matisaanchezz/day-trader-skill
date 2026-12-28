@@ -558,10 +558,12 @@ class DailyRun:
         return None
 
     def wait_for_fill(self, order):
-        for _ in range(FILL_WAIT_SECONDS):
-            if not active(order):
+        deadline = time.monotonic() + FILL_WAIT_SECONDS
+        while active(order):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return
-            time.sleep(1)
+            time.sleep(min(1, remaining))
             try:
                 order = self.broker.lookup(order["client_order_id"], order["id"]) or order
             except BotError:

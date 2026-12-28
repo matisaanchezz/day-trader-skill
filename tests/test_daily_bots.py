@@ -176,9 +176,14 @@ class DailyBots(unittest.TestCase):
     def setUp(self):
         self.broker = MutableBroker(deepcopy(self.fixture))
         self.events = []
-        sleep = patch.object(daily.time, "sleep")
-        sleep.start()
-        self.addCleanup(sleep.stop)
+        self.now = 0
+        for name, fake in (("sleep", self.advance), ("monotonic", lambda: self.now)):
+            clock = patch.object(daily.time, name, side_effect=fake)
+            clock.start()
+            self.addCleanup(clock.stop)
+
+    def advance(self, seconds):
+        self.now += seconds
 
     def run_strategy(self, strategy, paper=False, symbols=None, reservations=None):
         ledger = self.ledger(strategy)
@@ -307,6 +312,20 @@ class DailyBots(unittest.TestCase):
         self.assertEqual(daily.time.sleep.call_count, daily.FILL_WAIT_SECONDS)
         self.assertIn(("cancel", parent["id"]), self.broker.writes)
         self.assertNotIn("QQQ", ledger.positions)
+
+    def test_slow_status_polls_count_against_the_wait_window(self):
+        lookup = self.broker.lookup
+
+        def slow(client_id, order_id=None):
+            order = lookup(client_id, order_id)
+            if order and order["side"] == "buy" and order["status"] == "new":
+                self.advance(9)
+            return order
+
+        with patch.object(self.broker, "lookup", side_effect=slow):
+            self.run_strategy(RSI2, paper=True, symbols=("QQQ",))
+        self.assertEqual(daily.time.sleep.call_count, 3)
+        self.assertIn(("cancel", self.broker.doc["orders"][-1]["id"]), self.broker.writes)
 
     def test_before_open_no_order_writes(self):
         self.broker.doc["clock"].update(is_open=False, timestamp="2025-11-18T08:59:00-05:00")
