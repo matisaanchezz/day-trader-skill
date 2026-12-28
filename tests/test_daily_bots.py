@@ -259,6 +259,7 @@ class DailyBots(unittest.TestCase):
     def test_ask_at_or_below_stop_is_rejected_despite_the_buffer(self):
         for ask in (142.03, 141.90):
             with self.subTest(ask=ask):
+                self.broker, self.events = MutableBroker(deepcopy(self.fixture)), []
                 self.broker.doc["quotes"]["QQQ"]["ap"] = ask
                 self.run_strategy(RSI2, paper=True, symbols=("QQQ",))
                 self.assertNotIn(("buy", "QQQ"), self.broker.writes)
