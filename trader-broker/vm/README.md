@@ -101,6 +101,12 @@ Si falla el primero, el segundo no arranca; revisa el journal antes de
 reintentar. El horario de entrada de los bots sigue limitado por el reloj
 de mercado, incluso si inicias el servicio manualmente.
 
+Cada entrada se envía como orden límite al ask de apertura más 0,10%, espera
+hasta 30 segundos el fill y cancela lo que no se haya ejecutado. La cantidad
+se calcula con ese precio límite, por lo que el riesgo planificado por entrada
+sigue en 1% como máximo. Si ya instalaste los bots, vuelve a ejecutar el
+instalador para actualizar `/opt/day-trader-daily`.
+
 Para pausar, desactiva el timer con
 `sudo systemctl disable --now day-trader-daily.timer`. Si ya se ejecutó el
 servicio alguna vez, también puedes crear el interruptor con

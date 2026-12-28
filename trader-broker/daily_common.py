@@ -26,6 +26,8 @@ DATA = "https://data.alpaca.markets"
 TERMINAL = {"filled", "canceled", "expired", "rejected", "replaced"}
 CENT = Decimal("0.01")
 SYMBOL = re.compile(r"[A-Z]{1,5}(?:\.[A-Z])?")
+ENTRY_BUFFER = Decimal("0.001")
+FILL_WAIT_SECONDS = 30
 
 
 class BotError(Exception):
@@ -549,9 +551,19 @@ class DailyRun:
             local = to_eastern(timestamp(quote_["t"]).astimezone(timezone.utc))
             ask = number(quote_["ap"])
             if local >= self.opened and ask > 0:
-                return ask.quantize(CENT, rounding=ROUND_UP)
+                return (ask * (1 + ENTRY_BUFFER)).quantize(CENT, rounding=ROUND_UP)
         self.emit("missing_open_quote", symbol=symbol)
         return None
+
+    def wait_for_fill(self, order):
+        for _ in range(FILL_WAIT_SECONDS):
+            if not active(order):
+                return
+            time.sleep(1)
+            try:
+                order = self.broker.lookup(order["client_order_id"], order["id"]) or order
+            except BotError:
+                pass
 
     def cancel_and_wait(self, order):
         if order["status"] != "pending_cancel":
@@ -739,8 +751,7 @@ class DailyRun:
                 fields["client_order_id"] = client_id
             self.emit(event, **fields)
             if self.options.paper:
-                if active(order) and not filled(order):
-                    time.sleep(2)
+                self.wait_for_fill(order)
                 self.reconcile()
                 self.exits((symbol,), cancel_remaining=True)
                 final_entry = self.ledger.entry_orders[symbol]

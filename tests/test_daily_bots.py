@@ -202,7 +202,7 @@ class DailyBots(unittest.TestCase):
         self.assertEqual([x["symbol"] for x in self.events_for("plan_exit")], ["AAPL"])
         [entry] = self.events_for("plan_entry")
         self.assertEqual(entry["symbol"], "QQQ")
-        self.assertEqual(entry["entry_price"], "146.75")
+        self.assertEqual(entry["entry_price"], "146.90")
         self.assertLess(entry["score"], 10)
         self.assertLessEqual(Decimal(entry["planned_risk"]), 500)
 
@@ -246,6 +246,58 @@ class DailyBots(unittest.TestCase):
         self.run_strategy(RSI2)
         self.assertEqual(self.events_for("missing_open_quote"), [{"symbol": "QQQ"}])
         self.assertEqual(self.events_for("plan_entry"), [])
+
+    def test_entry_limit_is_buffered_above_ask_and_sized_on_the_limit(self):
+        self.broker.doc["quotes"]["QQQ"]["ap"] = 146.75
+        self.run_strategy(RSI2)
+        [entry] = self.events_for("plan_entry")
+        limit, stop = Decimal(entry["entry_price"]), Decimal(entry["stop_price"])
+        self.assertEqual(limit, Decimal("146.90"))
+        self.assertEqual(entry["qty"], daily.size_position(limit, stop, 50000, 50000))
+        self.assertLessEqual(entry["qty"] * (limit - stop), 500)
+
+    def fill_on_poll(self, polls, error_first=False):
+        lookup = self.broker.lookup
+        seen = []
+
+        def delayed(client_id, order_id=None):
+            order = lookup(client_id, order_id)
+            if order and order["side"] == "buy" and order["symbol"] == "QQQ" and order["status"] == "new":
+                seen.append(client_id)
+                if error_first and len(seen) == 1:
+                    raise daily.BotError("GET failed")
+                if len(seen) == polls:
+                    qty, price = order["qty"], order["limit_price"]
+                    order.update(status="filled", filled_qty=qty, filled_avg_price=price,
+                                 legs=[{"id": client_id + "-stop", "symbol": "QQQ", "side": "sell",
+                                        "type": "stop", "status": "held", "qty": qty, "filled_qty": "0"}])
+                    self.broker.doc["positions"].append({"symbol": "QQQ", "side": "long", "qty": qty,
+                                                         "market_value": str(int(qty) * Decimal(price))})
+            return order
+
+        return patch.object(self.broker, "lookup", side_effect=delayed)
+
+    def test_slow_fill_within_wait_window_is_kept(self):
+        with self.fill_on_poll(daily.FILL_WAIT_SECONDS):
+            ledger = self.run_strategy(RSI2, paper=True)
+        parent = self.broker.doc["orders"][-1]
+        self.assertEqual(parent["status"], "filled")
+        self.assertNotIn(("cancel", parent["id"]), self.broker.writes)
+        self.assertEqual(ledger.positions["QQQ"]["qty"], parent["qty"])
+        self.assertEqual(daily.time.sleep.call_count, daily.FILL_WAIT_SECONDS)
+
+    def test_failed_status_poll_does_not_abandon_the_entry(self):
+        with self.fill_on_poll(3, error_first=True):
+            ledger = self.run_strategy(RSI2, paper=True)
+        self.assertEqual(ledger.positions["QQQ"]["qty"], self.broker.doc["orders"][-1]["qty"])
+        self.assertEqual(daily.time.sleep.call_count, 3)
+
+    def test_unfilled_entry_is_canceled_after_the_wait_window(self):
+        ledger = self.run_strategy(RSI2, paper=True)
+        parent = self.broker.doc["orders"][-1]
+        self.assertEqual(daily.time.sleep.call_count, daily.FILL_WAIT_SECONDS)
+        self.assertIn(("cancel", parent["id"]), self.broker.writes)
+        self.assertNotIn("QQQ", ledger.positions)
 
     def test_before_open_no_order_writes(self):
         self.broker.doc["clock"].update(is_open=False, timestamp="2025-11-18T08:59:00-05:00")
@@ -326,7 +378,7 @@ class DailyBots(unittest.TestCase):
 
         with patch.object(self.broker, "submit_oto_buy", side_effect=fill_first):
             ledger = self.run_strategy(Breakout20, paper=True, symbols=("MSFT", "META"))
-        self.assertEqual(ledger.deployed(), Decimal("19666"))
+        self.assertEqual(ledger.deployed(), Decimal("19679.94"))
         self.assertEqual([(x["symbol"], x["qty"]) for x in self.events_for("submitted_entry")], [("MSFT", 41)])
         self.assertEqual(self.events_for("entry_not_sized"), [{"symbol": "META"}])
 
