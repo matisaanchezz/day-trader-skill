@@ -344,6 +344,8 @@ class BotLedger:
             if legs and (len(legs) != 1 or legs[0]["symbol"] != symbol or legs[0]["side"] != "sell"
                          or legs[0]["type"] != "stop"):
                 raise BotError("unexpected protective legs for " + symbol)
+            exit_order = self.owned_order(broker, symbol, record, "exit") if record.get("exit_client_id") else None
+            exit_fills = filled(exit_order) if exit_order else 0
             attached_stop = legs[0] if legs else None
             stop = attached_stop
             prior_stop_fills = 0
@@ -352,23 +354,22 @@ class BotLedger:
                     raise BotError("replacement stop conflicts with the entry or attached stop for " + symbol)
                 prior_stop_fills = filled(attached_stop)
                 stop = self.owned_order(broker, symbol, record, "stop")
+                prior_exit_fills = (exit_fills if exit_fills
+                                    and timestamp(exit_order["submitted_at"]) < timestamp(stop["submitted_at"])
+                                    else 0)
                 if (stop["type"] != "stop" or stop["time_in_force"] != "gtc"
                         or number(stop["stop_price"]) != number(record["stop_price"])
-                        or number(stop["qty"]) != filled(entry) - prior_stop_fills):
+                        or number(stop["qty"]) != filled(entry) - prior_stop_fills - prior_exit_fills):
                     raise BotError("replacement stop does not match the position for " + symbol)
             elif record.get("stop_order_id") and (not stop or stop["id"] != record["stop_order_id"]):
                 raise BotError("protective stop identity changed for " + symbol)
-            exit_order = None
-            if record.get("exit_client_id"):
-                exit_order = self.owned_order(broker, symbol, record, "exit")
             self.entry_orders[symbol] = entry
             if stop:
                 self.stop_orders[symbol] = stop
                 record["stop_order_id"] = stop["id"]
             if exit_order:
                 self.exit_orders[symbol] = exit_order
-            owns_qty = (filled(entry) - prior_stop_fills - (filled(stop) if stop else 0)
-                        - (filled(exit_order) if exit_order else 0))
+            owns_qty = filled(entry) - prior_stop_fills - (filled(stop) if stop else 0) - exit_fills
             held = self.held.get(symbol)
             if not active(entry) and not (stop and active(stop)) and not (exit_order and active(exit_order)):
                 if owns_qty == 0 or held is None:

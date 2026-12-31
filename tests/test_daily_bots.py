@@ -425,6 +425,7 @@ class DailyBots(unittest.TestCase):
 
     def test_owned_replacement_stop_is_reconciled_and_used_for_exit(self):
         ledger, stop = self.replacement_stop()
+        stop["submitted_at"] = "2025-11-17T14:31:00Z"
         runner = daily.DailyRun(self.broker, ledger, daily.EntryReservations(), RSI2, SimpleNamespace(paper=True),
                                 lambda event, **fields: self.events.append((event, fields)))
         runner.load_session()
@@ -433,6 +434,32 @@ class DailyBots(unittest.TestCase):
         self.assertEqual(ledger.positions["AAPL"]["qty"], "15")
         runner.exits()
         self.assertEqual(self.broker.writes, [("cancel", stop["id"]), ("sell", "AAPL")])
+        exit_order = self.broker.doc["orders"][-1]
+        exit_order.update(status="filled", filled_qty="15")
+        self.broker.doc["positions"].pop(0)
+        runner.reconcile()
+        self.assertNotIn("AAPL", ledger.positions)
+        self.assertEqual(ledger.state["closed"][0]["reason"], "exit_filled")
+
+    def test_replacement_stop_covers_remaining_shares_after_partial_exit(self):
+        ledger, stop = self.replacement_stop()
+        exit_order = {"id": "partial-exit", "client_order_id": "rsi2-exit-partial", "symbol": "AAPL",
+                      "side": "sell", "status": "expired", "qty": "15", "filled_qty": "5",
+                      "submitted_at": "2025-11-17T14:31:00Z"}
+        self.broker.doc["orders"].append(exit_order)
+        self.broker.doc["positions"][0]["qty"] = "10"
+        ledger.positions["AAPL"].update(exit_client_id=exit_order["client_order_id"], exit_order_id=exit_order["id"])
+        stop["qty"] = "10"
+
+        ledger.reconcile(self.broker)
+        self.assertEqual(ledger.stop_orders["AAPL"], stop)
+        self.assertEqual(ledger.positions["AAPL"]["qty"], "10")
+        ledger.verify_exclusive(self.broker, "AAPL")
+        self.assertEqual(self.broker.writes, [])
+
+        stop["qty"] = "15"
+        with self.assertRaisesRegex(daily.BotError, "replacement stop does not match"):
+            ledger.reconcile(self.broker)
 
     def test_filled_replacement_stop_closes_position_without_selling_again(self):
         ledger, stop = self.replacement_stop()
