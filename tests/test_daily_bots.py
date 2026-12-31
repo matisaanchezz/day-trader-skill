@@ -369,6 +369,86 @@ class DailyBots(unittest.TestCase):
         self.assertNotIn(("cancel", "rsi2-leg"), self.broker.writes)
         self.assertNotIn(("sell", "AAPL"), self.broker.writes)
 
+    def test_fresh_meta_fill_keeps_activating_oto_stop(self):
+        parent = {"id": "meta-entry", "client_order_id": "rsi2-entry-meta", "symbol": "META",
+                  "order_class": "oto", "side": "buy", "type": "limit", "status": "filled",
+                  "qty": "11", "filled_qty": "11", "filled_avg_price": "701.86", "limit_price": "703.83",
+                  "submitted_at": "2026-12-31T14:35:46Z"}
+        stop = {"id": "meta-stop", "client_order_id": "alpaca-leg", "symbol": "META",
+                "order_class": "oto", "side": "sell", "type": "stop", "status": "pending_new",
+                "qty": "11", "filled_qty": "0", "stop_price": "662.30"}
+        parent["legs"] = [stop]
+        self.broker.doc.update(
+            orders=[parent],
+            positions=[{"symbol": "META", "qty": "11", "side": "long", "market_value": "7720.46"}],
+            clock={"timestamp": "2026-12-31T14:36:01Z", "is_open": True},
+            calendar=[{"date": "2026-12-30", "open": "09:30"}, {"date": "2026-12-31", "open": "09:30"}],
+            bars={"META": [
+                {"t": "2026-12-%sT05:00:00Z" % day, "h": close, "l": close, "c": close}
+                for day, close in zip((23, 24, 28, 29, 30), (730.28, 737.59, 728.8, 722.1, 705.54))
+            ]})
+        ledger = daily.BotLedger(None, RSI2.bot_id, RSI2.prefix, seed={
+            "account_id": self.broker.account()["id"],
+            "positions": {"META": {"entry_client_id": parent["client_order_id"], "entry_order_id": parent["id"],
+                                   "entry_date": "2026-12-31", "entry_price": "703.83", "stop_price": "662.30",
+                                   "stop_order_id": stop["id"], "qty": "11"}}})
+        runner = daily.DailyRun(self.broker, ledger, daily.EntryReservations(), RSI2, SimpleNamespace(paper=True),
+                                lambda event, **fields: self.events.append((event, fields)))
+        runner.load_session()
+
+        def cancel_stop(order_id):
+            self.broker.writes.append(("cancel", order_id))
+            stop["status"] = "pending_cancel"
+
+        for status in ("held", "pending_new", "new"):
+            with self.subTest(status=status), patch.object(self.broker, "cancel", side_effect=cancel_stop):
+                stop["status"] = status
+                self.events.clear()
+                self.broker.writes.clear()
+                runner.reconcile()
+                runner.exits(("META",), cancel_remaining=True)
+                self.assertEqual(self.events_for("stop_cancel_pending"), [])
+                self.assertEqual(self.broker.writes, [])
+                self.assertEqual(stop["status"], status)
+                self.assertEqual(ledger.positions["META"]["qty"], "11")
+
+    def replacement_stop(self):
+        attached = self.broker.doc["orders"][0]["legs"][0]
+        attached.update(status="canceled")
+        stop = dict(attached, id="replacement-stop", client_order_id="rsi2-stop-recovery",
+                    status="new", time_in_force="gtc",
+                    submitted_at=self.broker.clock()["timestamp"])
+        self.broker.doc["orders"].append(stop)
+        ledger = self.ledger(RSI2)
+        ledger.positions["AAPL"].update(stop_client_id=stop["client_order_id"], stop_order_id=stop["id"])
+        return ledger, stop
+
+    def test_owned_replacement_stop_is_reconciled_and_used_for_exit(self):
+        ledger, stop = self.replacement_stop()
+        runner = daily.DailyRun(self.broker, ledger, daily.EntryReservations(), RSI2, SimpleNamespace(paper=True),
+                                lambda event, **fields: self.events.append((event, fields)))
+        runner.load_session()
+        runner.reconcile()
+        self.assertEqual(ledger.stop_orders["AAPL"], stop)
+        self.assertEqual(ledger.positions["AAPL"]["qty"], "15")
+        runner.exits()
+        self.assertEqual(self.broker.writes, [("cancel", stop["id"]), ("sell", "AAPL")])
+
+    def test_filled_replacement_stop_closes_position_without_selling_again(self):
+        ledger, stop = self.replacement_stop()
+        stop.update(status="filled", filled_qty=stop["qty"])
+        self.broker.doc["positions"].pop(0)
+        ledger.reconcile(self.broker)
+        self.assertNotIn("AAPL", ledger.positions)
+        self.assertEqual(ledger.state["closed"][0]["reason"], "stopped_out")
+
+    def test_foreign_replacement_stop_is_refused(self):
+        ledger, stop = self.replacement_stop()
+        stop["client_order_id"] = ledger.positions["AAPL"]["stop_client_id"] = "brk20-stop-foreign"
+        with self.assertRaisesRegex(daily.BotError, "foreign order"):
+            ledger.reconcile(self.broker)
+        self.assertEqual(self.broker.writes, [])
+
     def test_strategy_exit_requires_a_close_after_entry_date(self):
         for entry_date in ("2025-11-17", "2025-11-18"):
             with self.subTest(entry_date=entry_date):

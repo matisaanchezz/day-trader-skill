@@ -344,8 +344,19 @@ class BotLedger:
             if legs and (len(legs) != 1 or legs[0]["symbol"] != symbol or legs[0]["side"] != "sell"
                          or legs[0]["type"] != "stop"):
                 raise BotError("unexpected protective legs for " + symbol)
-            stop = legs[0] if legs else None
-            if record.get("stop_order_id") and (not stop or stop["id"] != record["stop_order_id"]):
+            attached_stop = legs[0] if legs else None
+            stop = attached_stop
+            prior_stop_fills = 0
+            if record.get("stop_client_id"):
+                if active(entry) or not attached_stop or active(attached_stop):
+                    raise BotError("replacement stop conflicts with the entry or attached stop for " + symbol)
+                prior_stop_fills = filled(attached_stop)
+                stop = self.owned_order(broker, symbol, record, "stop")
+                if (stop["type"] != "stop" or stop["time_in_force"] != "gtc"
+                        or number(stop["stop_price"]) != number(record["stop_price"])
+                        or number(stop["qty"]) != filled(entry) - prior_stop_fills):
+                    raise BotError("replacement stop does not match the position for " + symbol)
+            elif record.get("stop_order_id") and (not stop or stop["id"] != record["stop_order_id"]):
                 raise BotError("protective stop identity changed for " + symbol)
             exit_order = None
             if record.get("exit_client_id"):
@@ -356,7 +367,8 @@ class BotLedger:
                 record["stop_order_id"] = stop["id"]
             if exit_order:
                 self.exit_orders[symbol] = exit_order
-            owns_qty = filled(entry) - (filled(stop) if stop else 0) - (filled(exit_order) if exit_order else 0)
+            owns_qty = (filled(entry) - prior_stop_fills - (filled(stop) if stop else 0)
+                        - (filled(exit_order) if exit_order else 0))
             held = self.held.get(symbol)
             if not active(entry) and not (stop and active(stop)) and not (exit_order and active(exit_order)):
                 if owns_qty == 0 or held is None:
@@ -387,7 +399,7 @@ class BotLedger:
 
     def verify_exclusive(self, broker, symbol):
         entry = self.entry_orders[symbol]
-        related = {entry["id"]}
+        related = {order["id"] for order in flatten([entry])}
         if symbol in self.stop_orders:
             related.add(self.stop_orders[symbol]["id"])
         if symbol in self.exit_orders:
@@ -605,7 +617,7 @@ class DailyRun:
                 continue
             protective = (stop is not None
                           and (stop["status"] in {"new", "partially_filled", "accepted"}
-                               or (stop["status"] == "held" and entry["status"] == "filled"))
+                               or (stop["status"] in {"held", "pending_new"} and entry["status"] == "filled"))
                           and number(stop["qty"]) - filled(stop) == number(record["qty"]))
             if protective and self.as_of <= record["entry_date"]:
                 continue
